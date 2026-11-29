@@ -18,7 +18,7 @@ Go 标准库 only，单文件 `main.go`，无第三方依赖，不管理任何 A
 
 ## 特性
 
-- **只有 429 重试，5xx 有限重试**：429 无限次、无 `maxRetries`；502/503/504 及 Cloudflare 52x（520–526，含 524）走 `max5xxRetries`（代码默认 `0` 不重试，shipped `config.json` 为 `5`），耗尽后 HTML 错误页包装为 OpenAI 兼容 JSON，防 Agent SDK 解析崩溃；网络错误不重放非幂等 `POST`，直接 502。
+- **429 无限重试，5xx 与网络错误共用有限预算**：429 无限次、无 `maxRetries`；502/503/504 及 Cloudflare 52x（520–526，含 524）与网络层错误（连接重置/拒绝、DNS 解析失败、HTTP2 流错误、EOF、响应头超时）共用 `max5xxRetries`（代码默认 `0` 不重试，shipped `config.json` 为 `5`），单个请求总尝试次数上限 `1 + max5xxRetries`；5xx 耗尽后 HTML 错误页包装为 OpenAI 兼容 JSON，防 Agent SDK 解析崩溃；网络错误重放对 agent 不可见（响应头未到、未收到任何字节），耗尽回 502。
 - **重试权归网关，SDK 不再叠加重试**：网关判定「重试无意义」的最终响应（配额耗尽 429、5xx 额度用尽）带 `x-should-retry: false`，openai / anthropic SDK 见此头不再重发，避免把网关刚花完的等待时间再乘几倍。
 - **流式 / 非流式分开超时**：按请求体 `"stream": true` 选 client——流式响应头秒回，用短的 `responseHeaderTimeoutSec` 兜底；非流式要等整段回答生成完才出响应头，用 `nonStreamResponseHeaderTimeoutSec`，长回答不会被误杀成 502。
 - **首字节前可重试，首字节后不回头**：`WriteHeader` 之后只做流式透传，绝不重试。
@@ -97,7 +97,7 @@ const client = new OpenAI({
 
 | 路径 | 阶段一 | 阶段二 |
 | :--- | :--- | :--- |
-| 以 `/chat/completions`、`/responses`、`/messages` 结尾（尾部斜杠忽略，转发路径不变） | 请求体读入内存 → 429 / 网关层 5xx 重试循环 | 流式透传 |
+| 以 `/chat/completions`、`/responses`、`/messages` 结尾（尾部斜杠忽略，转发路径不变） | 请求体读入内存 → 429 / 5xx / 网络错误重试循环 | 流式透传 |
 | 其他 | 直接流式转发 `r.Body`（不缓冲、不重试、不包装） | 流式透传 |
 
 重试路径请求体上限 `maxBodyBytes`（默认 16MB），超出返回 413。重试需要把请求体留在内存，**内存放大 ≈ 并发数 × (`maxBodyBytes` + 64KB)**。透传路径显式设置 `req.ContentLength = r.ContentLength`，避免请求体退化成 chunked。
@@ -137,11 +137,13 @@ delay = decideDelay(retryAfterCapped, rampDelay, min(delaysMs), jitterRatio, sma
 - 两种典型行为：
   - 持续 `Retry-After: 60s`（normalRamp）→ `min(60s,40s)=40s`，缓坡恒 ≤10s，`delay` **恒为 40s**，表现为「被 Retry-After 压住」。
   - 持续 `Retry-After: 1` → `delay` 为 `2,2,3,3,3,4.5,4.5,6.75,10,2,...`，锯齿生效。
-- 退出条件：客户端断开（静默返回、不写响应）、拿到非 429 响应、明确配额耗尽；网络错误另走 502。
+- 退出条件：客户端断开（静默返回、不写响应）、拿到非 429 响应、明确配额耗尽；网络错误走与 5xx 共用的有限重试（见下），耗尽回 502。
 
 **`smallRetryAfterFixed: true` 的额外分支**：当上游 `Retry-After` 解析成功、值 `> 0`、且 **`<=`** 所选 ramp 的 `min(delaysMs)` 时，延迟直接取 `min(delaysMs) × 抖动`，**不与 `rampDelay` 取 `max`**，即跳过爬坡序列。适用于「按秒补充令牌桶」型上游（如持续 `Retry-After: 1` 或 `2`），避免被 ramp 的 2s/3s/4.5s 拖慢。`rampIndex` 仍恒递增，因此 fixed 结束后不会从 ramp 头部重新开始。
 
 **5xx（502/503/504 + Cloudflare 52x）的处理**：走 `max5xxRetries` 有限重试（代码默认 `0` 即不重试，shipped `config.json` 为 `5`），延迟复用与 429 相同的 `max(capped, rampDelay)`（含 `Retry-After` 封顶），退避 ramp 用 `normalRamp`，`rampIndex` 与 429 共享递增。52x 家族（520–526，判定见 `isGatewayFailure`）非 RFC 标准码（Go 标准库无常量），按「哪一环怎么掉链子」区分：520 源站回了无法解析的响应、521 源站拒连、522 建连超时、523 源站不可达、524 源站响应超时、525/526 TLS 握手/证书失败。共同语义：链路层故障、响应未消费任何字节（重放 POST 安全）、错误页必为 HTML（拦截包装正是为此）；除 524 外均为秒级快速失败，整段并入重试代价可控（持久性故障如 526 多花的重试时间仅 ~20s）。524 的触发时间：标准版文档默认 ~100s，实测部分公益站 20–30s 即回（可能套了 CF 系国内 CDN，或聚合站网关自身超时后合成 524 页），以实测为准。应用层故障（500 等）仍原样透传、不重试。重试耗尽后，若响应体含 `<html` / `<!doctype html`（大小写不敏感），拦截并包装为 OpenAI 兼容 JSON：`{"error":{"message":"Upstream returned <code> with an HTML error page; intercepted and wrapped by llm-retry-gateway.","type":"upstream_error"}}`，`Content-Type` 覆写为 `application/json; charset=utf-8`，同时摘掉 `Content-Encoding`（新 body 是明文）；非 HTML 响应体以 `max429BodyBytes`（64KB）截断副本透传——超长错误体极罕见，但截断的 JSON 可能不再是合法 JSON。**该逻辑仅覆盖 chat 路径**；passthrough 路径的 5xx 仍原样透传、不重试。
+
+**网络层错误（连接重置/拒绝、DNS 解析失败、HTTP2 流错误、EOF、响应头超时）的处理**：`client.Do` 返回错误即响应头从未到达，agent 尚未收到任何字节，重放对 agent 不可见。与 5xx 共用同一份 `max5xxRetries` 预算和 `rampIndex` 曲线（`retryNetworkFailure`），没有 `Retry-After` 可参考，退避完全由 `normalRamp` 决定；预算耗尽后回 502（不带 `x-should-retry: false`，SDK 自己的重试是最后的兜底）。唯一代价：上游可能已执行过一次却没能送出响应，重放会让它多生成一次（免费站可接受；OpenAI SDK 对连接错误同样重试）。agent 已断开（ctx 取消）时不重试、不写响应。
 
 ### 5. 阶段二透传
 
@@ -217,10 +219,10 @@ Te, Trailer, Transfer-Encoding, Upgrade, Proxy-Connection
 | `ambiguousRamp.delaysMs` | []int | 见示例 | 模糊配额退避序列，循环使用 |
 | `ambiguousRamp.jitterRatio` | float | `0.25` | 同上 |
 | `retryAfterCapRatio` | int | `4` | `Retry-After` 封顶比例，封顶 = 所选 ramp 的 `max(delaysMs) × 该值` |
-| `responseHeaderTimeoutSec` | int | `120` | 等上游响应头的超时秒数；覆盖建连后到响应头之间，不掐断 SSE 长流。超时 → 502（不重试）。**须大于上游自身的 524/504 触发时间**：标准版 Cloudflare 文档默认 ~100s，实测部分公益站 20–30s 就回——不确定链路时取 120 兜底两者；该超时只卡响应头，正常流式请求头到得快、不受影响。上游若在 ~60s 内必然回 504（如 Azure Application Gateway），可调小到 65 免得对死连接傻等 |
+| `responseHeaderTimeoutSec` | int | `120` | 等上游响应头的超时秒数；覆盖建连后到响应头之间，不掐断 SSE 长流。超时视为网络错误，按 `max5xxRetries` 重试，耗尽 → 502。**须大于上游自身的 524/504 触发时间**：标准版 Cloudflare 文档默认 ~100s，实测部分公益站 20–30s 就回——不确定链路时取 120 兜底两者；该超时只卡响应头，正常流式请求头到得快、不受影响。上游若在 ~60s 内必然回 504（如 Azure Application Gateway），可调小到 65 免得对死连接傻等 |
 | `nonStreamResponseHeaderTimeoutSec` | int | `600` | 仅用于请求体 `"stream": true` 之外的请求（重试路径）：非流式的响应头要等整段回答生成完才出，用短的 `responseHeaderTimeoutSec` 会把思考超过 2 分钟的长回答掐成 502。默认 600 与 openai SDK 默认整请求超时对齐；`0` = 不设上限，只受客户端超时约束（客户端断开即取消）。透传路径仍用 `responseHeaderTimeoutSec` |
 | `smallRetryAfterFixed` | bool | `false` | `true` 时：若 `Retry-After > 0` 且 **`<=`** 所选 ramp 的 `min(delaysMs)`，延迟固定为 `min(delaysMs) × [1-jitterRatio, 1+jitterRatio]`，跳过 ramp 爬坡；其余情况仍走 `max(capped, rampDelay)`。`false` 为原行为 |
-| `max5xxRetries` | int | `0`（shipped `config.json` 为 `5`） | 上游返回 502/503/504 及 Cloudflare 52x（520–526）时的最大重试次数（走 normalRamp 退避，与 429 共享 `rampIndex`，尊重 `Retry-After`）。重试耗尽后：响应体为 HTML 则拦截并包装为 OpenAI 兼容 JSON 错误，否则原样透传 |
+| `max5xxRetries` | int | `0`（shipped `config.json` 为 `5`） | 5xx（502/503/504 + Cloudflare 52x 520–526）与网络层错误共用的最大重试次数（走 normalRamp 退避，与 429 共享 `rampIndex`；5xx 尊重 `Retry-After`）。5xx 重试耗尽后：响应体为 HTML 则拦截并包装为 OpenAI 兼容 JSON 错误，否则原样透传；网络错误耗尽回 502 |
 | `quotaExhaustedPatterns` | []string | 见示例 | 明确配额耗尽子串（大小写不敏感） |
 | `rateLimitPatterns` | []string | 见示例 | 明确瞬时限流子串（大小写不敏感） |
 
@@ -243,7 +245,7 @@ Te, Trailer, Transfer-Encoding, Upgrade, Proxy-Connection
 | host 不在白名单 | 403 |
 | 请求 Host 非回环地址（防 DNS rebinding） | 421 |
 | 重试路径请求体超过 `maxBodyBytes` | 413 |
-| 透传路径上游失败 / 重试路径网络错误 / `http.NewRequest` 失败（**均不重试**，不带 `x-should-retry: false`——SDK 自己的重试仍是网络抖动的兜底） | 502 |
+| 透传路径上游失败 / 重试路径网络错误重试耗尽 / `http.NewRequest` 失败（后者不重试；均不带 `x-should-retry: false`——网关已用尽自身重试，SDK 自己的重试是最后兜底） | 502 |
 | 客户端断开（ctx 取消） | 不写响应，静默返回 |
 | 明确配额耗尽 | 透传上游 429（前 64KB 截断副本，保留 `Retry-After`），带 `x-should-retry: false` |
 | 网关层 5xx 重试耗尽 | HTML 包装为 JSON / 非 HTML 透传，带 `x-should-retry: false` |
@@ -252,7 +254,7 @@ Te, Trailer, Transfer-Encoding, Upgrade, Proxy-Connection
 
 ## 日志
 
-`[INFO]` 级别输出 `req`（8 位 hex）、`attempt`、`upstream`、`status`、`class`、`retry_after`、`sleep_ms`、`final`（`ok` / `passthrough` / `502`）。`final=502` 表示网络错误直接退出；流中断用 `logger.Warn` 记日志后结束。
+`[INFO]` / `[WARN]` 级别输出 `req`（8 位 hex）、`attempt`、`upstream`、`status`、`class`、`retry_after`、`retry_used`、`sleep_ms`、`final`（`ok` / `passthrough` / `5xx_retry` / `5xx_intercept` / `502`）。`final=502` 表示网络错误重试耗尽（或预算为 0 时首次即退）；流中断用 `logger.Warn` 记日志后结束。
 
 ---
 
@@ -262,7 +264,7 @@ Te, Trailer, Transfer-Encoding, Upgrade, Proxy-Connection
 go test ./... -v
 ```
 
-`main_test.go` 覆盖：URL 提取与白名单归一化、四类分类器优先级、退避与 `Retry-After` 解析（含封顶与溢出防护）、逐跳头展开、合成响应 `Content-Length` 覆盖、错误响应格式、配置校验与环境变量覆盖、未知键拒绝，以及端到端的 429 重试→200、配额耗尽透传与 >64KB 截断、网络错误 502 不重试、非 chat 透传不重试且 `Content-Length` 不退化、`/responses`、`/messages` 与带尾部斜杠的 chat 路径同样走重试循环、流式 / 非流式各自的响应头超时、`x-should-retry: false` 只出现在网关判定重试无意义的最终响应上、`Expect` 头不透传、gzip 压缩的配额耗尽 429 不无限重试、gzip 压缩的 5xx HTML 照常包装为 JSON、524 及 52x 家族（520–526）与 502/503/504 同路（重试→成功 + HTML 包装）、400/403/413/421、`//` 前缀保留回归。
+`main_test.go` 覆盖：URL 提取与白名单归一化、四类分类器优先级、退避与 `Retry-After` 解析（含封顶与溢出防护）、逐跳头展开、合成响应 `Content-Length` 覆盖、错误响应格式、配置校验与环境变量覆盖、未知键拒绝，以及端到端的 429 重试→200、配额耗尽透传与 >64KB 截断、网络错误重试→成功 / 预算耗尽 502 / 与 5xx 共用同一预算 / 预算为 0 时不重试 / agent 断开不重试、非 chat 透传不重试且 `Content-Length` 不退化、`/responses`、`/messages` 与带尾部斜杠的 chat 路径同样走重试循环、流式 / 非流式各自的响应头超时、`x-should-retry: false` 只出现在网关判定重试无意义的最终响应上、`Expect` 头不透传、gzip 压缩的配额耗尽 429 不无限重试、gzip 压缩的 5xx HTML 照常包装为 JSON、524 及 52x 家族（520–526）与 502/503/504 同路（重试→成功 + HTML 包装）、400/403/413/421、`//` 前缀保留回归。
 
 > 本地 mock 用 `httptest.NewServer` 时需 `allowHttp: true`；`httptest.NewTLSServer` 可配合默认 `allowHttp: false`。
 > `-race` 需要 cgo + gcc，本机无 gcc 时跳过。
@@ -293,17 +295,17 @@ git push origin v0.1.0
 - 429 配额耗尽透传与 5xx 非 HTML 透传的响应体都固定截断到前 64KB（`max429BodyBytes`），**非字节级透传**：`Content-Length` 按截断后长度重写，截断的 JSON/gzip 副本可能无法被客户端解析。超长错误体极罕见，命中截断时网关会打 Warn 日志。
 - 压缩响应体（重试路径）：openai SDK 等客户端默认带 `Accept-Encoding`，Go Transport 此时**不会**自动解压；若原样转发，gzip 压缩的 429 会让分类器拿到压缩字节——`ClassQuotaExhausted` 永不命中，已明确耗尽的配额被无限重试；gzip 压缩的 5xx HTML 错误页同样检测失效，原样漏给 agent。因此重试路径转发前**删除**客户端的 `Accept-Encoding`：Transport 自行只协商 gzip 并透明解压，网关始终读到明文，上述两种情形都被正常处理（有回归用例）。副作用：重试路径回给客户端的响应体总是明文（`br`/`zstd` 不再协商）——回环本机流量，无实际代价。残余盲区：上游无视 `Accept-Encoding` 强行返回非 gzip 压缩体（极罕见），退化为分类不出 / 原样透传。passthrough 路径不检测响应体，`Accept-Encoding` 仍原样转发。
 - 429 响应体截断时是提前 `Close`（未读到 EOF），该连接不会归还共享连接池；错误响应场景可接受。
-- 网络错误不重试：上游建连后不发响应头会触发响应头超时 → 502（流式用 `responseHeaderTimeoutSec`，代码与 shipped `config.json` 均为 120s，兜底「标准版 Cloudflare ~100s 才回 524」的最坏情况；该超时只覆盖到响应头，不会掐断 SSE 长流。非流式用 `nonStreamResponseHeaderTimeoutSec`，默认 600s）。调大前务必确认 agent SDK 的整请求 timeout ≥ 2–3 倍单次尝试时间，否则 SDK 会先超时、客户端看不到 502。挂起连接会占满响应头超时，加剧并发压力。
+- 网络错误也会重试：上游建连后不发响应头会触发响应头超时，视为网络错误，与其他网络错误共用 `max5xxRetries` 预算——预算 > 0 时同一请求最多等 `(max5xxRetries + 1)` 个响应头超时（流式用 `responseHeaderTimeoutSec`，代码与 shipped `config.json` 均为 120s，兜底「标准版 Cloudflare ~100s 才回 524」的最坏情况；该超时只覆盖到响应头，不会掐断 SSE 长流。非流式用 `nonStreamResponseHeaderTimeoutSec`，默认 600s）。**超时类错误的重试会按预算倍数放大等待时间**：务必确认 agent SDK 的整请求 timeout ≥ `(max5xxRetries + 1)` × 单次尝试时间（shipped 配置下流式最坏 ≈ `6 × 120s + 退避`，会顶穿 openai SDK 默认 600s）——不想放大就调小超时或 `max5xxRetries`；真实链路中响应头超时远少于 524，通常由 524 主导等待。挂起连接会占满响应头超时，加剧并发压力。
 - 非流式 + 5xx 重试的时间预算更紧：非流式每次成功尝试本身可能就要几分钟，再叠加 `max5xxRetries` 次 524（每次 ~20–30s）可能顶穿 SDK 的整请求超时——SDK 先超时则网关随 ctx 取消停止，表现为 SDK 超时错误而非 524。流式调用不受此影响。
 - 5xx 重试耗时警告：**每次尝试的成本 ≈ 上游自己的超时触发时间**——504 类上游通常 ~60s；524 按标准版 Cloudflare 文档 ~100s，实测部分公益站 20–30s 即回；其余 52x（520/521/522/523/525/526）为秒级快速失败，重试成本可忽略。shipped 默认 `5` 按实测计：最坏 ≈ `6 × 30s + 退避 ≈ 230s`，openai SDK 默认 600s 内从容。设值方法：看网关日志 `attempt=` 的时间戳估出单次尝试成本 × `(max5xxRetries + 1)`，确认不超过 agent SDK 整请求超时（若某条链路单次逼近 100s，`5` 会到 ~610s 顶穿默认超时，调回 `3`）。
-- `x-should-retry: false` 的覆盖面：只在网关**已经判定重试无意义**的最终响应上设置（配额耗尽 429、5xx 额度用尽）。网络错误 502 **不带**此头——网关不重试网络错误，SDK 自己的 `max_retries` 是这类瞬时抖动的唯一兜底，代价是最坏再花 `max_retries` 次响应头超时。已核对 openai-python 与 anthropic-sdk-python 的 `_should_retry` 均优先服从此头；Node 版 SDK 及其它客户端未核对，不认此头时退回各 SDK 的默认重试行为（无害，只是慢）。
+- `x-should-retry: false` 的覆盖面：只在网关**已经判定重试无意义**的最终响应上设置（配额耗尽 429、5xx 额度用尽）。网络错误 502 **不带**此头——网关已用尽自身重试预算，SDK 自己的 `max_retries` 是最后的兜底，代价是最坏再花 `max_retries` 次响应头超时。已核对 openai-python 与 anthropic-sdk-python 的 `_should_retry` 均优先服从此头；Node 版 SDK 及其它客户端未核对，不认此头时退回各 SDK 的默认重试行为（无害，只是慢）。
 - 空 `allowedUpstreamHosts` 默认允许任意上游：回环监听下本机网页可借网关盲打内网。共享机器请务必配置白名单。
 
 ---
 
 ## 不做什么
 
-Key 池 / 轮换 / 降级、主动限流、配置热重载、Web UI、完整 SSE 缓冲、请求体或响应体 JSON 修改、API Key 管理（无环境变量注入、无兜底）、非 chat 端点重试、网络错误重试、`maxRetries`。
+Key 池 / 轮换 / 降级、主动限流、配置热重载、Web UI、完整 SSE 缓冲、请求体或响应体 JSON 修改、API Key 管理（无环境变量注入、无兜底）、非 chat 端点重试、`maxRetries`。
 
 ---
 
@@ -316,7 +318,7 @@ Key 池 / 轮换 / 降级、主动限流、配置热重载、Web UI、完整 SSE
 4.  newUpstreamClients(streamHeaderTimeout, nonStreamHeaderTimeout) → newHTTPClient(respHeaderTimeout)（ResponseHeaderTimeout 由配置传入、CheckRedirect）；client 在 main() 构造后经参数传递，无包级变量
 5.  main / loadConfig / validateConfig / errCh + select 优雅关闭
 6.  handle / extractUpstreamURL / normalizeHost / isLoopbackHost / isStreamRequest / writeUpstreamFailure / handleChat / handlePassthrough
-7.  forwardWithRetry / isGatewayFailure / readBodySnippet / retryGatewayFailure / wrapGatewayFailure / buildSyntheticResponse
+7.  forwardWithRetry / isGatewayFailure / readBodySnippet / retryGatewayFailure / retryNetworkFailure / wrapGatewayFailure / buildSyntheticResponse
 8.  classify / matchesAny / extractTextForMatching / readLimited
 9.  decideDelay / computeRampDelay / parseRetryAfter / capRetryAfter / sleepWithContext / rampFor
 10. streamResponse / copyHeader / prepareUpstreamHeader / delHopByHop / writeJSONError

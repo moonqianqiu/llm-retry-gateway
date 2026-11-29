@@ -3,7 +3,7 @@
 // Agent 把 OpenAI 兼容 base URL 指向 http://127.0.0.1:18888/https://upstream.host/v1，
 // 网关剥离前缀后转发到真实上游；/chat/completions、/responses、/messages 三个端点
 // （/chat/completions 为主，后两个按需）的 429 无限重试，
-// 网关层 5xx（502/503/504 + Cloudflare 52x）按 max5xxRetries 有限重试。
+// 网关层 5xx（502/503/504 + Cloudflare 52x）与网络层错误共用 max5xxRetries 有限重试。
 package main
 
 import (
@@ -95,11 +95,13 @@ type Config struct {
 	ResponseHeaderTimeoutSec int        `json:"responseHeaderTimeoutSec"`
 	// NonStreamResponseHeaderTimeoutSec 用于非流式请求：响应头要等整段回答生成完才出，
 	// 需要比流式长得多的上限；0 = 不设上限（只受客户端超时约束）。
-	NonStreamResponseHeaderTimeoutSec int      `json:"nonStreamResponseHeaderTimeoutSec"`
-	SmallRetryAfterFixed              bool     `json:"smallRetryAfterFixed"`
-	Max5xxRetries                     int      `json:"max5xxRetries"`
-	QuotaExhaustedPatterns            []string `json:"quotaExhaustedPatterns"`
-	RateLimitPatterns                 []string `json:"rateLimitPatterns"`
+	NonStreamResponseHeaderTimeoutSec int  `json:"nonStreamResponseHeaderTimeoutSec"`
+	SmallRetryAfterFixed              bool `json:"smallRetryAfterFixed"`
+	// Max5xxRetries 是 5xx 状态与网络层错误（连接重置 / DNS / EOF / HTTP2 流错误等）
+	// 共用的重试预算；0 = 两者都不重试。
+	Max5xxRetries          int      `json:"max5xxRetries"`
+	QuotaExhaustedPatterns []string `json:"quotaExhaustedPatterns"`
+	RateLimitPatterns      []string `json:"rateLimitPatterns"`
 }
 
 type Classification int
@@ -233,7 +235,7 @@ func defaultConfig() *Config {
 		ResponseHeaderTimeoutSec:          120,
 		NonStreamResponseHeaderTimeoutSec: 600, // 与 openai SDK 默认整请求超时 600s 对齐
 		SmallRetryAfterFixed:              false,
-		Max5xxRetries:                     0, // 默认不重试 5xx
+		Max5xxRetries:                     0, // 默认不重试 5xx / 网络错误
 		QuotaExhaustedPatterns: []string{
 			"credit_balance_exhausted",
 			"organization_usage_limit_exceeded",
@@ -541,8 +543,8 @@ func handlePassthrough(w http.ResponseWriter, r *http.Request, u *url.URL, logge
 }
 
 // writeUpstreamFailure 透传 / 重试两条路径共用的上游失败出口：客户端已断（ctx 取消）
-// 不写任何响应、静默返回；否则回 502。刻意不带 X-Should-Retry——网关不重试网络错误，
-// SDK 自己的 max_retries 仍是这类瞬时抖动的兜底。
+// 不写任何响应、静默返回；否则回 502。刻意不带 X-Should-Retry——网关已用尽重试预算
+// 仍然失败，SDK 自己的 max_retries 是最后的兜底。
 func writeUpstreamFailure(w http.ResponseWriter, ctx context.Context, err error) {
 	if ctx.Err() != nil {
 		return // 客户端已断，不写任何响应
@@ -578,14 +580,17 @@ func readBodySnippet(resp *http.Response, logger *Logger, reqID string, attempt 
 	return snippet, truncated
 }
 
-// forwardWithRetry 主循环骨架：429 无限重试（分类驱动退避）；网关层 5xx 有限重试，
-// 耗尽后拦截包装（见 retryGatewayFailure / wrapGatewayFailure）；其余状态码原样返回。
+// forwardWithRetry 主循环骨架：429 无限重试（分类驱动退避）；网关层 5xx 与网络层错误
+// 共用有限重试预算，5xx 耗尽后拦截包装（见 retryGatewayFailure / retryNetworkFailure /
+// wrapGatewayFailure）；其余状态码原样返回。
 func forwardWithRetry(ctx context.Context, upstreamURL string, bodyBytes []byte,
 	originalHeader http.Header, cfg *Config, logger *Logger, reqID string, client *http.Client) (*http.Response, error) {
 
 	attempt := 0
 	rampIndex := 0
-	retry5xxCount := 0 // 502/503/504 + Cloudflare 52x 的已用重试次数，独立于 429 的无限重试
+	// 5xx 状态与网络层错误共用的重试预算，独立于 429 的无限重试：同一请求无论怎样
+	// 混合失败，总尝试次数 = 1 + Max5xxRetries，退避曲线也连续共用。
+	hardRetries := 0
 
 	for {
 		attempt++
@@ -613,9 +618,17 @@ func forwardWithRetry(ctx context.Context, upstreamURL string, bodyBytes []byte,
 			return nil, ctx.Err()
 		}
 		if err != nil {
-			// 仅 429 重试；网络错误不重放非幂等 POST，直接返回 error。
-			logger.Warn("req=%s attempt=%d network_error=%v final=502", reqID, attempt, err)
-			return nil, err
+			// 网络层错误（连接重置/拒绝、DNS 失败、HTTP2 流错误、EOF）：与 5xx 共用同一份
+			// 重试预算和退避曲线。Do 报错 = 响应头未到，agent 尚未收到任何字节，重放不可见；
+			// 唯一代价是上游可能已执行过一次（免费站可接受，OpenAI SDK 对连接错误同样重试）。
+			retried, retryErr := retryNetworkFailure(ctx, err, &rampIndex, &hardRetries, cfg, logger, reqID, attempt)
+			if retryErr != nil {
+				return nil, retryErr // agent 已断：静默收手
+			}
+			if retried {
+				continue
+			}
+			return nil, err // 预算耗尽：交给 writeUpstreamFailure 回 502
 		}
 
 		if resp.StatusCode == http.StatusTooManyRequests {
@@ -654,7 +667,7 @@ func forwardWithRetry(ctx context.Context, upstreamURL string, bodyBytes []byte,
 		if isGatewayFailure(resp.StatusCode) {
 			bodySnippet, truncated := readBodySnippet(resp, logger, reqID, attempt)
 
-			retried, err := retryGatewayFailure(ctx, resp, &rampIndex, &retry5xxCount, cfg, logger, reqID, attempt)
+			retried, err := retryGatewayFailure(ctx, resp, &rampIndex, &hardRetries, cfg, logger, reqID, attempt)
 			if err != nil {
 				return nil, err
 			}
@@ -672,15 +685,16 @@ func forwardWithRetry(ctx context.Context, upstreamURL string, bodyBytes []byte,
 // retryGatewayFailure 决定网关错误是否继续重试：额度未用尽则按 normalRamp 退避
 // （Retry-After 封顶后作下限，rampIndex 与 429 共享保持退避曲线连续），睡眠后返回 true；
 // 额度耗尽记 final=5xx_intercept 并返回 false，由调用方走拦截包装。
-func retryGatewayFailure(ctx context.Context, resp *http.Response, rampIndex, retry5xxCount *int,
+// 额度与网络层错误共用（见 retryNetworkFailure）。
+func retryGatewayFailure(ctx context.Context, resp *http.Response, rampIndex, hardRetries *int,
 	cfg *Config, logger *Logger, reqID string, attempt int) (bool, error) {
-	if *retry5xxCount >= cfg.Max5xxRetries {
-		logger.Info("req=%s attempt=%d status=%d retries_5xx_used=%d final=5xx_intercept",
-			reqID, attempt, resp.StatusCode, *retry5xxCount)
+	if *hardRetries >= cfg.Max5xxRetries {
+		logger.Info("req=%s attempt=%d status=%d retries_used=%d final=5xx_intercept",
+			reqID, attempt, resp.StatusCode, *hardRetries)
 		return false, nil
 	}
 
-	*retry5xxCount++
+	*hardRetries++
 	ramp := &cfg.NormalRamp
 	capped := capRetryAfter(resp.Header.Get("Retry-After"), ramp, cfg.RetryAfterCapRatio)
 	rampDelay := computeRampDelay(ramp, *rampIndex)
@@ -690,6 +704,30 @@ func retryGatewayFailure(ctx context.Context, resp *http.Response, rampIndex, re
 	logger.Warn("req=%s attempt=%d status=%d final=5xx_retry capped_ms=%d ramp_ms=%d sleep_ms=%d before_attempt=%d",
 		reqID, attempt, resp.StatusCode, capped.Milliseconds(), rampDelay.Milliseconds(),
 		delay.Milliseconds(), attempt+1)
+	if !sleepWithContext(ctx, delay) {
+		return false, ctx.Err()
+	}
+	return true, nil
+}
+
+// retryNetworkFailure 决定网络层错误是否继续重试：与 retryGatewayFailure 共用 hardRetries
+// 预算与 rampIndex 退避曲线，保证总尝试次数有上限。网络错误没有 Retry-After，退避
+// 完全由 normalRamp 决定；ctx 已取消（agent 断）返回 ctx.Err() 由调用方静默收手。
+func retryNetworkFailure(ctx context.Context, cause error, rampIndex, hardRetries *int,
+	cfg *Config, logger *Logger, reqID string, attempt int) (bool, error) {
+	if *hardRetries >= cfg.Max5xxRetries {
+		logger.Warn("req=%s attempt=%d network_error=%v retries_used=%d final=502",
+			reqID, attempt, cause, *hardRetries)
+		return false, nil
+	}
+
+	*hardRetries++
+	delay := computeRampDelay(&cfg.NormalRamp, *rampIndex)
+	(*rampIndex)++ // 与 429 / 5xx 共享，保持退避曲线连续
+
+	logger.Warn("req=%s attempt=%d network_error=%v retry_used=%d/%d ramp_ms=%d sleep_ms=%d before_attempt=%d",
+		reqID, attempt, cause, *hardRetries, cfg.Max5xxRetries,
+		delay.Milliseconds(), delay.Milliseconds(), attempt+1)
 	if !sleepWithContext(ctx, delay) {
 		return false, ctx.Err()
 	}

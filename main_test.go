@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"math"
 	"net/http"
@@ -643,6 +644,23 @@ func failThenSSE(calls *int32, fail func(w http.ResponseWriter, r *http.Request)
 	}
 }
 
+// dropConn 模拟网络层瞬断：不做任何 HTTP 响应，直接劫持并关闭 TCP 连接，
+// 让网关的 client.Do 收到 EOF / connection reset 这类传输层错误（无状态码可读）。
+func dropConn(t *testing.T, w http.ResponseWriter) {
+	t.Helper()
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		t.Error("test upstream does not support hijack")
+		return
+	}
+	conn, _, err := hj.Hijack()
+	if err != nil {
+		t.Errorf("hijack: %v", err)
+		return
+	}
+	conn.Close()
+}
+
 // assertWrappedJSON 断言网关把 HTML 错误页包装为 OpenAI 兼容 JSON：Content-Type 覆写、
 // Content-Encoding 摘除（新 body 是明文）、type=upstream_error 且 message 含上游状态码。
 func assertWrappedJSON(t *testing.T, h http.Header, body []byte, upstreamCode int) {
@@ -822,7 +840,8 @@ func TestE2E_RetryPathsCovered(t *testing.T) {
 
 // TestE2E_NonStreamHeaderTimeout：流式请求用短的 responseHeaderTimeoutSec，非流式用
 // nonStreamResponseHeaderTimeoutSec。上游 300ms 才出响应头：流式（50ms 上限）被兜底成 502，
-// 非流式（3s 上限）正常拿到 200。
+// 非流式（3s 上限）正常拿到 200。超时属网络错误、也会被重试（见 TestE2E_NetworkError*），
+// 本用例只验证超时选择，故显式关掉重试预算。
 func TestE2E_NonStreamHeaderTimeout(t *testing.T) {
 	slow := func(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(300 * time.Millisecond)
@@ -830,7 +849,9 @@ func TestE2E_NonStreamHeaderTimeout(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	}
-	gw := startGatewayWith(t, testConfig(), newUpstreamClients(50*time.Millisecond, 3*time.Second))
+	cfg := testConfig()
+	cfg.Max5xxRetries = 0
+	gw := startGatewayWith(t, cfg, newUpstreamClients(50*time.Millisecond, 3*time.Second))
 	defer gw.Close()
 	up := httptest.NewServer(http.HandlerFunc(slow))
 	defer up.Close()
@@ -907,8 +928,11 @@ func TestE2E_ExpectHeaderStripped(t *testing.T) {
 	}
 }
 
-func TestE2E_NetworkError502NoRetry(t *testing.T) {
+// TestE2E_NetworkErrorZeroBudget502：max5xxRetries=0 时网络错误与 5xx 一致、不重试，
+// 单次尝试即回 502（上游端口 1 无服务，连接被拒）。
+func TestE2E_NetworkErrorZeroBudget502(t *testing.T) {
 	cfg := testConfig()
+	cfg.Max5xxRetries = 0
 	gw := startGateway(t, cfg)
 	defer gw.Close()
 
@@ -989,6 +1013,100 @@ func TestE2E_524RetryAndWrap(t *testing.T) {
 		}
 		assertWrappedJSON(t, h, body, 524)
 	})
+}
+
+// TestE2E_NetworkErrorRetriedThenOK：第 1 次连接被硬断（没有任何状态码），第 2 次正常。
+// 网络层错误必须进入重试，而不是像「非 5xx」那样直接回 502。
+func TestE2E_NetworkErrorRetriedThenOK(t *testing.T) {
+	var calls int32
+	cfg := testConfig()
+	cfg.Max5xxRetries = 2
+	upstream := failThenSSE(&calls, func(w http.ResponseWriter, _ *http.Request) {
+		dropConn(t, w)
+	}, 1)
+	status, _, body := e2ePost(t, cfg, upstream, "/v1/chat/completions", `{"model":"gpt-4o-mini"}`)
+
+	if status != http.StatusOK {
+		t.Fatalf("status = %d, body = %q", status, body)
+	}
+	if got := atomic.LoadInt32(&calls); got != 2 {
+		t.Errorf("upstream calls = %d, want 2 (one network error retry then success)", got)
+	}
+}
+
+// TestE2E_NetworkErrorBudgetExhausted：连接每次都断，预算耗尽后回 502。
+// 该 502 不带 X-Should-Retry——SDK 自己的 max_retries 是最后的兜底。
+func TestE2E_NetworkErrorBudgetExhausted(t *testing.T) {
+	var calls int32
+	cfg := testConfig()
+	cfg.Max5xxRetries = 2
+	status, h, body := e2ePost(t, cfg, func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		dropConn(t, w)
+	}, "/v1/chat/completions", `{"model":"gpt-4o-mini"}`)
+
+	if status != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", status)
+	}
+	if got := atomic.LoadInt32(&calls); got != 3 {
+		t.Errorf("upstream calls = %d, want 3 (1 attempt + 2 retries)", got)
+	}
+	if !strings.Contains(string(body), "upstream request failed") {
+		t.Errorf("body = %q, want upstream request failure message", body)
+	}
+	if h.Get("X-Should-Retry") != "" {
+		t.Error("exhausted network-error 502 must NOT carry X-Should-Retry: false")
+	}
+}
+
+// TestE2E_NetworkErrorShares5xxBudget：524 与网络错误共用一份预算（Max5xxRetries=2）。
+// 第 1 次 524、第 2 次断连已花完全部额度，第 3 次 502 必须直接返回而不是再重试；
+// 若两种错误各自计数，调用次数会超过 3。
+func TestE2E_NetworkErrorShares5xxBudget(t *testing.T) {
+	var calls int32
+	cfg := testConfig()
+	cfg.Max5xxRetries = 2
+	status, _, body := e2ePost(t, cfg, func(w http.ResponseWriter, r *http.Request) {
+		switch atomic.AddInt32(&calls, 1) {
+		case 1:
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(524)
+			_, _ = w.Write([]byte("<html><body>error code: 524</body></html>"))
+		case 2:
+			dropConn(t, w)
+		default:
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte("plain 502"))
+		}
+	}, "/v1/chat/completions", `{"model":"gpt-4o-mini"}`)
+
+	if status != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", status)
+	}
+	if got := atomic.LoadInt32(&calls); got != 3 {
+		t.Errorf("upstream calls = %d, want 3 (budget shared by 524 and network error)", got)
+	}
+	if !strings.Contains(string(body), "plain 502") {
+		t.Errorf("body = %q, want the third attempt's plain-text 502 passthrough", body)
+	}
+}
+
+// TestRetryNetworkFailureClientGone：agent 已断（ctx 取消）时不睡眠、不重试，
+// 直接交还 ctx 错误，由 writeUpstreamFailure 静默收手。
+func TestRetryNetworkFailureClientGone(t *testing.T) {
+	cfg := testConfig()
+	cfg.Max5xxRetries = 5
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	rampIndex, hardRetries := 0, 0
+	retried, err := retryNetworkFailure(ctx, io.ErrUnexpectedEOF, &rampIndex, &hardRetries, cfg, testLogger(), "req", 1)
+	if retried {
+		t.Error("retried = true, want false when client is gone")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("err = %v, want context.Canceled", err)
+	}
 }
 
 func TestE2E_52xFamilyWrappedAsJSON(t *testing.T) {
