@@ -156,17 +156,26 @@ func (l *Logger) Error(f string, a ...any) {
 	}
 }
 
-func parseLogLevel(s string) LogLevel {
+// levelFromString 解析 logLevel 配置值；ok=false 表示非法。合法值集合只在此维护：
+// parseLogLevel 对非法值回退 LevelInfo，validateConfig 据此启动报错。
+func levelFromString(s string) (LogLevel, bool) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "debug":
-		return LevelDebug
+		return LevelDebug, true
+	case "info":
+		return LevelInfo, true
 	case "warn":
-		return LevelWarn
+		return LevelWarn, true
 	case "error":
-		return LevelError
+		return LevelError, true
 	default:
-		return LevelInfo
+		return LevelInfo, false
 	}
+}
+
+func parseLogLevel(s string) LogLevel {
+	level, _ := levelFromString(s)
+	return level
 }
 
 // ---------------------------------------------------------------------------
@@ -292,9 +301,7 @@ func validateConfig(cfg *Config) error {
 	if cfg.Max5xxRetries < 0 {
 		return fmt.Errorf("max5xxRetries must be >= 0, got %d", cfg.Max5xxRetries)
 	}
-	switch strings.ToLower(strings.TrimSpace(cfg.LogLevel)) {
-	case "debug", "info", "warn", "error":
-	default:
+	if _, ok := levelFromString(cfg.LogLevel); !ok {
 		return fmt.Errorf("logLevel must be debug/info/warn/error, got %q", cfg.LogLevel)
 	}
 	for i, h := range cfg.AllowedUpstreamHosts {
@@ -339,13 +346,12 @@ func main() {
 		logger.Warn("allowedUpstreamHosts is empty; gateway will forward to ANY host including internal network. Set it to a whitelist if this machine is shared.")
 	}
 
+	streamHeaderTimeout := time.Duration(cfg.ResponseHeaderTimeoutSec) * time.Second
+	nonStreamHeaderTimeout := time.Duration(cfg.NonStreamResponseHeaderTimeoutSec) * time.Second
+
 	// 按配置构造上游 client，经参数传递给各 handler，不使用包级变量。
-	clients := newUpstreamClients(
-		time.Duration(cfg.ResponseHeaderTimeoutSec)*time.Second,
-		time.Duration(cfg.NonStreamResponseHeaderTimeoutSec)*time.Second)
-	logger.Info("response_header_timeout stream=%s non_stream=%s",
-		time.Duration(cfg.ResponseHeaderTimeoutSec)*time.Second,
-		time.Duration(cfg.NonStreamResponseHeaderTimeoutSec)*time.Second)
+	clients := newUpstreamClients(streamHeaderTimeout, nonStreamHeaderTimeout)
+	logger.Info("response_header_timeout stream=%s non_stream=%s", streamHeaderTimeout, nonStreamHeaderTimeout)
 
 	srv := &http.Server{
 		Addr: cfg.Listen,
@@ -405,11 +411,12 @@ func handle(w http.ResponseWriter, r *http.Request, cfg *Config, logger *Logger,
 	if isRetryPath(u.Path) {
 		handleChat(w, r, u, cfg, logger, clients)
 	} else {
-		handlePassthrough(w, r, u, cfg, logger, clients.stream)
+		handlePassthrough(w, r, u, logger, clients.stream)
 	}
 }
 
 func extractUpstreamURL(r *http.Request, cfg *Config) (*url.URL, error) {
+	// 优先原始 RequestURI（保留 // 与字面 :）；HTTP/2 下 RequestURI 为空，回退 EscapedPath 拼上 RawQuery。
 	raw := r.RequestURI
 	if raw == "" {
 		raw = r.URL.EscapedPath()
@@ -418,26 +425,18 @@ func extractUpstreamURL(r *http.Request, cfg *Config) (*url.URL, error) {
 		}
 	}
 
-	path, query := raw, ""
-	if i := strings.Index(raw, "?"); i >= 0 {
-		path, query = raw[:i], raw[i+1:]
-	}
-
 	switch {
-	case strings.HasPrefix(path, "/https://"):
-	case strings.HasPrefix(path, "/http://"):
+	case strings.HasPrefix(raw, "/https://"):
+	case strings.HasPrefix(raw, "/http://"):
 		if !cfg.AllowHttp {
 			return nil, errHTTPNotAllowed
 		}
 	default:
 		return nil, fmt.Errorf("missing upstream URL, expected path like /https://host/v1/...")
 	}
-	upstream := path[1:]
-	if query != "" {
-		upstream += "?" + query
-	}
 
-	u, err := url.Parse(upstream)
+	// 剥掉首个 / 得到完整上游 URL（query 原样保留），交 url.Parse 拆解。
+	u, err := url.Parse(raw[1:])
 	if err != nil {
 		return nil, err
 	}
@@ -474,11 +473,7 @@ func normalizeHost(h string) string {
 // 与 validateConfig 的 listen 校验语义一致，但放行整个回环组，
 // 避免「listen 配 127.0.0.1 而客户端用 localhost」的误杀。
 func isLoopbackHost(h string) bool {
-	switch normalizeHost(h) {
-	case "127.0.0.1", "::1", "localhost":
-		return true
-	}
-	return false
+	return slices.Contains([]string{"127.0.0.1", "::1", "localhost"}, normalizeHost(h))
 }
 
 // isStreamRequest 按请求体的 "stream": true 判定——OpenAI（/chat/completions、/responses）
@@ -514,10 +509,7 @@ func handleChat(w http.ResponseWriter, r *http.Request, u *url.URL, cfg *Config,
 	}
 	resp, err := forwardWithRetry(ctx, u.String(), bodyBytes, r.Header, cfg, logger, reqID, client)
 	if err != nil {
-		if ctx.Err() != nil {
-			return // 客户端已断，不写任何响应
-		}
-		writeJSONError(w, http.StatusBadGateway, "upstream request failed: "+err.Error())
+		writeUpstreamFailure(w, ctx, err)
 		return
 	}
 	defer resp.Body.Close()
@@ -525,34 +517,37 @@ func handleChat(w http.ResponseWriter, r *http.Request, u *url.URL, cfg *Config,
 	streamResponse(ctx, w, resp, logger, reqID)
 }
 
-func handlePassthrough(w http.ResponseWriter, r *http.Request, u *url.URL, cfg *Config, logger *Logger, client *http.Client) {
+func handlePassthrough(w http.ResponseWriter, r *http.Request, u *url.URL, logger *Logger, client *http.Client) {
 	ctx := r.Context()
 	reqID := newRequestID()
 
 	req, err := http.NewRequestWithContext(ctx, r.Method, u.String(), r.Body)
 	if err != nil {
-		writeJSONError(w, http.StatusBadGateway, "upstream request failed: "+err.Error())
+		writeUpstreamFailure(w, ctx, err)
 		return
 	}
-	req.ContentLength = r.ContentLength
+	req.ContentLength = r.ContentLength // 显式设置，避免请求体退化成 chunked
 
-	copyHeader(req.Header, r.Header)
-	req.Header.Del("Host")
-	req.Header.Del("Content-Length")
-	req.Header.Del("Expect") // RFC 7231：代理不得转发 Expect，否则每次转发白等 1s ExpectContinueTimeout
-	delHopByHop(req.Header)
+	prepareUpstreamHeader(req.Header, r.Header)
 
 	resp, err := client.Do(req)
 	if err != nil {
-		if ctx.Err() != nil {
-			return
-		}
-		writeJSONError(w, http.StatusBadGateway, "upstream request failed: "+err.Error())
+		writeUpstreamFailure(w, ctx, err)
 		return
 	}
 	defer resp.Body.Close()
 
 	streamResponse(ctx, w, resp, logger, reqID)
+}
+
+// writeUpstreamFailure 透传 / 重试两条路径共用的上游失败出口：客户端已断（ctx 取消）
+// 不写任何响应、静默返回；否则回 502。刻意不带 X-Should-Retry——网关不重试网络错误，
+// SDK 自己的 max_retries 仍是这类瞬时抖动的兜底。
+func writeUpstreamFailure(w http.ResponseWriter, ctx context.Context, err error) {
+	if ctx.Err() != nil {
+		return // 客户端已断，不写任何响应
+	}
+	writeJSONError(w, http.StatusBadGateway, "upstream request failed: "+err.Error())
 }
 
 // ---------------------------------------------------------------------------
@@ -570,6 +565,17 @@ func isGatewayFailure(code int) bool {
 		return true
 	}
 	return code >= 520 && code <= 526
+}
+
+// readBodySnippet 读取 429 / 5xx 响应体的截断副本（上限 max429BodyBytes），供 429 分类
+// 与 5xx HTML 检测共用；读体中断时副本可能缺关键 pattern，留痕便于排障。读完即关 body。
+func readBodySnippet(resp *http.Response, logger *Logger, reqID string, attempt int) ([]byte, bool) {
+	snippet, truncated, err := readLimited(resp.Body, max429BodyBytes)
+	if err != nil {
+		logger.Warn("req=%s attempt=%d upstream body read error: %v", reqID, attempt, err)
+	}
+	resp.Body.Close()
+	return snippet, truncated
 }
 
 // forwardWithRetry 主循环骨架：429 无限重试（分类驱动退避）；网关层 5xx 有限重试，
@@ -592,16 +598,12 @@ func forwardWithRetry(ctx context.Context, upstreamURL string, bodyBytes []byte,
 			return nil, err
 		}
 
-		copyHeader(req.Header, originalHeader)
-		req.Header.Del("Host")
-		req.Header.Del("Content-Length")
-		req.Header.Del("Expect") // RFC 7231：代理不得转发 Expect，否则每次重试白等 1s ExpectContinueTimeout
+		prepareUpstreamHeader(req.Header, originalHeader)
 		// 客户端自带 Accept-Encoding 时 Transport 不透明解压，429 分类 / 5xx HTML 检测拿到的会是压缩字节
 		// （压缩的配额耗尽 429 → 无限重试；压缩的 524 HTML → 漏到 agent）。删掉后 Transport 自行协商
 		// gzip 并透明解压，网关始终读到明文。
 		req.Header.Del("Accept-Encoding")
-		delHopByHop(req.Header)
-		// Authorization 已在 originalHeader 中，copyHeader 已透传。
+		// Authorization 已在 originalHeader 中，prepareUpstreamHeader 已原样复制透传。
 
 		resp, err := client.Do(req)
 		if ctx.Err() != nil {
@@ -617,11 +619,7 @@ func forwardWithRetry(ctx context.Context, upstreamURL string, bodyBytes []byte,
 		}
 
 		if resp.StatusCode == http.StatusTooManyRequests {
-			bodySnippet, truncated, err := readLimited(resp.Body, max429BodyBytes)
-			if err != nil && err != io.EOF { // 读体中断时 snippet 可能缺关键 pattern，留痕便于排障
-				logger.Warn("req=%s attempt=%d upstream body read error: %v", reqID, attempt, err)
-			}
-			resp.Body.Close()
+			bodySnippet, truncated := readBodySnippet(resp, logger, reqID, attempt)
 
 			class := classify(bodySnippet, resp.Header, cfg)
 			logger.Info("req=%s attempt=%d status=429 class=%v retry_after=%q upstream=%s",
@@ -654,11 +652,7 @@ func forwardWithRetry(ctx context.Context, upstreamURL string, bodyBytes []byte,
 		// 链路层网关错误（502/503/504 + Cloudflare 52x）：按 max5xxRetries 有限重试，
 		// 耗尽后拦截 HTML 包装为 OpenAI 兼容 JSON。判定见 isGatewayFailure。
 		if isGatewayFailure(resp.StatusCode) {
-			bodySnippet, truncated, err := readLimited(resp.Body, max429BodyBytes)
-			if err != nil && err != io.EOF {
-				logger.Warn("req=%s attempt=%d upstream body read error: %v", reqID, attempt, err)
-			}
-			resp.Body.Close()
+			bodySnippet, truncated := readBodySnippet(resp, logger, reqID, attempt)
 
 			retried, err := retryGatewayFailure(ctx, resp, &rampIndex, &retry5xxCount, cfg, logger, reqID, attempt)
 			if err != nil {
@@ -796,15 +790,11 @@ func extractTextForMatching(bodyBytes []byte) string {
 func classify(bodyBytes []byte, headers http.Header, cfg *Config) Classification {
 	haystack := strings.ToLower(extractTextForMatching(bodyBytes))
 
-	for _, p := range cfg.QuotaExhaustedPatterns {
-		if strings.Contains(haystack, strings.ToLower(p)) {
-			return ClassQuotaExhausted
-		}
+	if matchesAny(haystack, cfg.QuotaExhaustedPatterns) {
+		return ClassQuotaExhausted
 	}
-	for _, p := range cfg.RateLimitPatterns {
-		if strings.Contains(haystack, strings.ToLower(p)) {
-			return ClassRateLimit
-		}
+	if matchesAny(haystack, cfg.RateLimitPatterns) {
+		return ClassRateLimit
 	}
 	if strings.Contains(haystack, "insufficient_quota") {
 		return ClassAmbiguousQuota
@@ -813,6 +803,16 @@ func classify(bodyBytes []byte, headers http.Header, cfg *Config) Classification
 		return ClassRateLimit
 	}
 	return ClassUnclassified
+}
+
+// matchesAny 大小写不敏感子串匹配任一 pattern（haystack 须已小写化）。
+func matchesAny(haystack string, patterns []string) bool {
+	for _, p := range patterns {
+		if strings.Contains(haystack, strings.ToLower(p)) {
+			return true
+		}
+	}
+	return false
 }
 
 // readLimited 最多读 limit 字节；多读 1 字节以区分「恰好 limit 长」与「被截断」（truncated）。
@@ -946,6 +946,17 @@ func copyHeader(dst, src http.Header) {
 			dst.Add(k, v)
 		}
 	}
+}
+
+// prepareUpstreamHeader 复制客户端请求头并做代理基础清理：剥掉 Host / Content-Length /
+// Expect（RFC 7231：代理不得转发 Expect，否则白等 1s ExpectContinueTimeout）与逐跳头，
+// 透传与重试两条转发路径共用；重试路径在此之上另行删除 Accept-Encoding（见 forwardWithRetry）。
+func prepareUpstreamHeader(dst, src http.Header) {
+	copyHeader(dst, src)
+	dst.Del("Host")
+	dst.Del("Content-Length")
+	dst.Del("Expect")
+	delHopByHop(dst)
 }
 
 // delHopByHop 先展开 Connection / Proxy-Connection 的 token，再删固定 9 项。

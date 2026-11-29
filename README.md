@@ -312,14 +312,14 @@ Key 池 / 轮换 / 降级、主动限流、配置热重载、Web UI、完整 SSE
 ```text
 1.  imports（crand "crypto/rand" + mrand "math/rand" 别名；min/max 内建、slices.Min/Max 取 ramp 极值，均 Go 1.21+）
 2.  常量：hopByHopHeaders、max429BodyBytes、retryPathSuffixes + isRetryPath、错误消息、gatewayError
-3.  类型：Config, RampConfig, Classification, Logger, LogLevel, upstreamClients
+3.  类型：Config, RampConfig, Classification, Logger, LogLevel, levelFromString, upstreamClients
 4.  newUpstreamClients(streamHeaderTimeout, nonStreamHeaderTimeout) → newHTTPClient(respHeaderTimeout)（ResponseHeaderTimeout 由配置传入、CheckRedirect）；client 在 main() 构造后经参数传递，无包级变量
 5.  main / loadConfig / validateConfig / errCh + select 优雅关闭
-6.  handle / extractUpstreamURL / normalizeHost / isLoopbackHost / isStreamRequest / handleChat / handlePassthrough
-7.  forwardWithRetry / isGatewayFailure / retryGatewayFailure / wrapGatewayFailure / buildSyntheticResponse
-8.  classify / extractTextForMatching / readLimited
+6.  handle / extractUpstreamURL / normalizeHost / isLoopbackHost / isStreamRequest / writeUpstreamFailure / handleChat / handlePassthrough
+7.  forwardWithRetry / isGatewayFailure / readBodySnippet / retryGatewayFailure / wrapGatewayFailure / buildSyntheticResponse
+8.  classify / matchesAny / extractTextForMatching / readLimited
 9.  decideDelay / computeRampDelay / parseRetryAfter / capRetryAfter / sleepWithContext / rampFor
-10. streamResponse / copyHeader / delHopByHop / writeJSONError
+10. streamResponse / copyHeader / prepareUpstreamHeader / delHopByHop / writeJSONError
 11. newRequestID
 ```
 
