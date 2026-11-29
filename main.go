@@ -1,7 +1,9 @@
 // llm-retry-gateway — 本地 LLM 429 重试代理网关（单文件、Go 标准库 only）。
 //
 // Agent 把 OpenAI 兼容 base URL 指向 http://127.0.0.1:18888/https://upstream.host/v1，
-// 网关剥离前缀后转发到真实上游；仅对 /chat/completions 的 HTTP 429 无限重试。
+// 网关剥离前缀后转发到真实上游；/chat/completions、/responses、/messages 三个端点
+// （/chat/completions 为主，后两个按需）的 429 无限重试，
+// 网关层 5xx（502/503/504 + Cloudflare 52x）按 max5xxRetries 有限重试。
 package main
 
 import (
@@ -19,6 +21,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -29,7 +32,23 @@ import (
 // 2. 常量
 // ---------------------------------------------------------------------------
 
-const max429BodyBytes = 64 << 10 // 65536，429 响应体固定上限，与 maxBodyBytes 解耦
+const max429BodyBytes = 64 << 10 // 65536，429 分类 / 5xx HTML 检测共用的响应体读取上限，与 maxBodyBytes 解耦
+
+// retryPathSuffixes 列出走「缓冲请求体 → 429/5xx 重试 → HTML 包装」的端点：
+// OpenAI /chat/completions、/responses，Anthropic /messages。其余路径直接透传。
+var retryPathSuffixes = []string{"/chat/completions", "/responses", "/messages"}
+
+// isRetryPath 按路径后缀判定；尾部斜杠忽略（/v1/chat/completions/ 也算），
+// 转发给上游的路径本身不变。
+func isRetryPath(path string) bool {
+	path = strings.TrimSuffix(path, "/")
+	for _, s := range retryPathSuffixes {
+		if strings.HasSuffix(path, s) {
+			return true
+		}
+	}
+	return false
+}
 
 var hopByHopHeaders = []string{
 	"Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization",
@@ -74,10 +93,13 @@ type Config struct {
 	AmbiguousRamp            RampConfig `json:"ambiguousRamp"`
 	RetryAfterCapRatio       int        `json:"retryAfterCapRatio"`
 	ResponseHeaderTimeoutSec int        `json:"responseHeaderTimeoutSec"`
-	SmallRetryAfterFixed     bool       `json:"smallRetryAfterFixed"`
-	Max5xxRetries            int        `json:"max5xxRetries"`
-	QuotaExhaustedPatterns   []string   `json:"quotaExhaustedPatterns"`
-	RateLimitPatterns        []string   `json:"rateLimitPatterns"`
+	// NonStreamResponseHeaderTimeoutSec 用于非流式请求：响应头要等整段回答生成完才出，
+	// 需要比流式长得多的上限；0 = 不设上限（只受客户端超时约束）。
+	NonStreamResponseHeaderTimeoutSec int      `json:"nonStreamResponseHeaderTimeoutSec"`
+	SmallRetryAfterFixed              bool     `json:"smallRetryAfterFixed"`
+	Max5xxRetries                     int      `json:"max5xxRetries"`
+	QuotaExhaustedPatterns            []string `json:"quotaExhaustedPatterns"`
+	RateLimitPatterns                 []string `json:"rateLimitPatterns"`
 }
 
 type Classification int
@@ -148,10 +170,25 @@ func parseLogLevel(s string) LogLevel {
 }
 
 // ---------------------------------------------------------------------------
-// 4. HTTP client 构造（ResponseHeaderTimeout 由配置传入；main() 构造后经参数
-//    传递给 handle / handleChat / handlePassthrough / forwardWithRetry，
-//    无包级变量）
+// 4. HTTP client 构造。流式 / 非流式各一个 client（只差 ResponseHeaderTimeout），
+//    main() 构造后经参数传递给 handle / handleChat / handlePassthrough / forwardWithRetry，
+//    无包级变量。
 // ---------------------------------------------------------------------------
+
+// upstreamClients 按请求是否流式选用：
+//   - stream：响应头秒回，可用较短的 ResponseHeaderTimeoutSec 兜底「建连后上游不吭声」；
+//   - nonStream：响应头要等整段生成完才出，用 NonStreamResponseHeaderTimeoutSec，
+//     否则思考超过 2 分钟的长回答会被误杀成 502。
+type upstreamClients struct {
+	stream, nonStream *http.Client
+}
+
+func newUpstreamClients(streamHeaderTimeout, nonStreamHeaderTimeout time.Duration) *upstreamClients {
+	return &upstreamClients{
+		stream:    newHTTPClient(streamHeaderTimeout),
+		nonStream: newHTTPClient(nonStreamHeaderTimeout),
+	}
+}
 
 func newHTTPClient(respHeaderTimeout time.Duration) *http.Client {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
@@ -173,7 +210,7 @@ func defaultConfig() *Config {
 		Listen:               "127.0.0.1:18888",
 		AllowHttp:            false,
 		AllowedUpstreamHosts: []string{},
-		MaxBodyBytes:         262144,
+		MaxBodyBytes:         16 << 20, // 16MB：带图 / base64 / 超长上下文的请求远超旧的 256KB
 		LogLevel:             "info",
 		NormalRamp: RampConfig{
 			DelaysMs:    []int{2000, 2000, 3000, 3000, 3000, 4500, 4500, 6750, 10000},
@@ -183,10 +220,11 @@ func defaultConfig() *Config {
 			DelaysMs:    []int{4000, 6000, 9000, 13500, 20250, 30000},
 			JitterRatio: 0.25,
 		},
-		RetryAfterCapRatio:       4,
-		ResponseHeaderTimeoutSec: 120,
-		SmallRetryAfterFixed:     false,
-		Max5xxRetries:            0, // 默认不重试 5xx
+		RetryAfterCapRatio:                4,
+		ResponseHeaderTimeoutSec:          120,
+		NonStreamResponseHeaderTimeoutSec: 600, // 与 openai SDK 默认整请求超时 600s 对齐
+		SmallRetryAfterFixed:              false,
+		Max5xxRetries:                     0, // 默认不重试 5xx
 		QuotaExhaustedPatterns: []string{
 			"credit_balance_exhausted",
 			"organization_usage_limit_exceeded",
@@ -212,7 +250,9 @@ func loadConfig(path string) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("cannot read config %q: %w", path, err)
 	}
-	if err := json.Unmarshal(data, cfg); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields() // 键名拼错直接启动失败，与「不静默回退默认值」的设计一致
+	if err := dec.Decode(cfg); err != nil {
 		return nil, fmt.Errorf("invalid config %q: %w", path, err)
 	}
 
@@ -234,9 +274,7 @@ func validateConfig(cfg *Config) error {
 	if err != nil {
 		return fmt.Errorf("invalid listen address %q: %w", cfg.Listen, err)
 	}
-	switch strings.ToLower(host) {
-	case "127.0.0.1", "::1", "localhost":
-	default:
+	if !isLoopbackHost(host) {
 		return fmt.Errorf("listen host %q is not loopback: only 127.0.0.1 / ::1 / localhost allowed", host)
 	}
 	if cfg.MaxBodyBytes < 1024 {
@@ -248,8 +286,24 @@ func validateConfig(cfg *Config) error {
 	if cfg.ResponseHeaderTimeoutSec < 1 {
 		return fmt.Errorf("responseHeaderTimeoutSec must be >= 1, got %d", cfg.ResponseHeaderTimeoutSec)
 	}
+	if cfg.NonStreamResponseHeaderTimeoutSec < 0 {
+		return fmt.Errorf("nonStreamResponseHeaderTimeoutSec must be >= 0 (0 = unlimited), got %d", cfg.NonStreamResponseHeaderTimeoutSec)
+	}
 	if cfg.Max5xxRetries < 0 {
 		return fmt.Errorf("max5xxRetries must be >= 0, got %d", cfg.Max5xxRetries)
+	}
+	switch strings.ToLower(strings.TrimSpace(cfg.LogLevel)) {
+	case "debug", "info", "warn", "error":
+	default:
+		return fmt.Errorf("logLevel must be debug/info/warn/error, got %q", cfg.LogLevel)
+	}
+	for i, h := range cfg.AllowedUpstreamHosts {
+		t := strings.TrimSpace(h)
+		if t == "" || strings.Contains(t, "://") || strings.Contains(t, "/") {
+			// 「https://api.example.com」这类条目经 normalizeHost 会归一成 "https"，
+			// 静默变成永不匹配的死规则，故启动即拒收。
+			return fmt.Errorf("allowedUpstreamHosts[%d] %q must be a bare hostname (no scheme or path)", i, h)
+		}
 	}
 	for name, ramp := range map[string]RampConfig{
 		"normalRamp":    cfg.NormalRamp,
@@ -286,14 +340,17 @@ func main() {
 	}
 
 	// 按配置构造上游 client，经参数传递给各 handler，不使用包级变量。
-	respHeaderTimeout := time.Duration(cfg.ResponseHeaderTimeoutSec) * time.Second
-	client := newHTTPClient(respHeaderTimeout)
-	logger.Info("response_header_timeout=%s", respHeaderTimeout)
+	clients := newUpstreamClients(
+		time.Duration(cfg.ResponseHeaderTimeoutSec)*time.Second,
+		time.Duration(cfg.NonStreamResponseHeaderTimeoutSec)*time.Second)
+	logger.Info("response_header_timeout stream=%s non_stream=%s",
+		time.Duration(cfg.ResponseHeaderTimeoutSec)*time.Second,
+		time.Duration(cfg.NonStreamResponseHeaderTimeoutSec)*time.Second)
 
 	srv := &http.Server{
 		Addr: cfg.Listen,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			handle(w, r, cfg, logger, client)
+			handle(w, r, cfg, logger, clients)
 		}),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
@@ -327,7 +384,15 @@ func main() {
 // 6. 请求处理
 // ---------------------------------------------------------------------------
 
-func handle(w http.ResponseWriter, r *http.Request, cfg *Config, logger *Logger, client *http.Client) {
+func handle(w http.ResponseWriter, r *http.Request, cfg *Config, logger *Logger, clients *upstreamClients) {
+	// Host 校验（防 DNS rebinding）：恶意页面能把域名 DNS 指到 127.0.0.1 让请求到达网关，
+	// 但浏览器禁止 JS 伪造 Host 头——非回环 Host 必是 rebinding/伪造，直接拒收。
+	if !isLoopbackHost(r.Host) {
+		msg := fmt.Sprintf("untrusted request host %q; possible DNS rebinding, rejected", r.Host)
+		logger.Warn("%s", msg)
+		writeJSONError(w, http.StatusMisdirectedRequest, msg)
+		return
+	}
 	u, err := extractUpstreamURL(r, cfg)
 	if err != nil {
 		if ge, ok := err.(*gatewayError); ok {
@@ -337,10 +402,10 @@ func handle(w http.ResponseWriter, r *http.Request, cfg *Config, logger *Logger,
 		}
 		return
 	}
-	if strings.HasSuffix(u.Path, "/chat/completions") {
-		handleChat(w, r, u, cfg, logger, client)
+	if isRetryPath(u.Path) {
+		handleChat(w, r, u, cfg, logger, clients)
 	} else {
-		handlePassthrough(w, r, u, cfg, logger, client)
+		handlePassthrough(w, r, u, cfg, logger, clients.stream)
 	}
 }
 
@@ -358,18 +423,16 @@ func extractUpstreamURL(r *http.Request, cfg *Config) (*url.URL, error) {
 		path, query = raw[:i], raw[i+1:]
 	}
 
-	var upstream string
 	switch {
 	case strings.HasPrefix(path, "/https://"):
-		upstream = path[1:]
 	case strings.HasPrefix(path, "/http://"):
 		if !cfg.AllowHttp {
 			return nil, errHTTPNotAllowed
 		}
-		upstream = path[1:]
 	default:
 		return nil, fmt.Errorf("missing upstream URL, expected path like /https://host/v1/...")
 	}
+	upstream := path[1:]
 	if query != "" {
 		upstream += "?" + query
 	}
@@ -377,12 +440,6 @@ func extractUpstreamURL(r *http.Request, cfg *Config) (*url.URL, error) {
 	u, err := url.Parse(upstream)
 	if err != nil {
 		return nil, err
-	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return nil, fmt.Errorf("unsupported scheme: %s", u.Scheme)
-	}
-	if u.Scheme == "http" && !cfg.AllowHttp {
-		return nil, errHTTPNotAllowed
 	}
 	if u.Host == "" {
 		return nil, fmt.Errorf("missing host in upstream URL")
@@ -413,7 +470,28 @@ func normalizeHost(h string) string {
 	return strings.TrimSuffix(h, ".")
 }
 
-func handleChat(w http.ResponseWriter, r *http.Request, u *url.URL, cfg *Config, logger *Logger, client *http.Client) {
+// isLoopbackHost 判断 Host 头是否指向本机（回环三兄弟，端口可任意）。
+// 与 validateConfig 的 listen 校验语义一致，但放行整个回环组，
+// 避免「listen 配 127.0.0.1 而客户端用 localhost」的误杀。
+func isLoopbackHost(h string) bool {
+	switch normalizeHost(h) {
+	case "127.0.0.1", "::1", "localhost":
+		return true
+	}
+	return false
+}
+
+// isStreamRequest 按请求体的 "stream": true 判定——OpenAI（/chat/completions、/responses）
+// 与 Anthropic（/messages）字段名一致。解析失败 / 字段缺省按非流式处理（拿更长的超时，只会更安全）。
+func isStreamRequest(body []byte) bool {
+	var v struct {
+		Stream bool `json:"stream"`
+	}
+	_ = json.Unmarshal(body, &v)
+	return v.Stream
+}
+
+func handleChat(w http.ResponseWriter, r *http.Request, u *url.URL, cfg *Config, logger *Logger, clients *upstreamClients) {
 	ctx := r.Context()
 	reqID := newRequestID()
 
@@ -423,10 +501,17 @@ func handleChat(w http.ResponseWriter, r *http.Request, u *url.URL, cfg *Config,
 		return
 	}
 	if len(bodyBytes) > cfg.MaxBodyBytes {
+		// 排空最多 1MB 剩余 body，让客户端发完并读到 413（否则客户端可能先收到连接重置）；
+		// 超过 1MB 的超大 body 仍会触发 RST，可接受。
+		_, _ = io.CopyN(io.Discard, r.Body, 1<<20)
 		writeJSONError(w, http.StatusRequestEntityTooLarge, errMsgBodyTooLarge)
 		return
 	}
 
+	client := clients.stream
+	if !isStreamRequest(bodyBytes) {
+		client = clients.nonStream
+	}
 	resp, err := forwardWithRetry(ctx, u.String(), bodyBytes, r.Header, cfg, logger, reqID, client)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -454,6 +539,7 @@ func handlePassthrough(w http.ResponseWriter, r *http.Request, u *url.URL, cfg *
 	copyHeader(req.Header, r.Header)
 	req.Header.Del("Host")
 	req.Header.Del("Content-Length")
+	req.Header.Del("Expect") // RFC 7231：代理不得转发 Expect，否则每次转发白等 1s ExpectContinueTimeout
 	delHopByHop(req.Header)
 
 	resp, err := client.Do(req)
@@ -473,12 +559,27 @@ func handlePassthrough(w http.ResponseWriter, r *http.Request, u *url.URL, cfg *
 // 7. 重试循环
 // ---------------------------------------------------------------------------
 
+// isGatewayFailure 判定「链路层/网关层故障」：502/503/504（标准网关错误）
+// + Cloudflare 52x 家族 520–526（非 RFC 标准码，Go 标准库无对应常量；
+// 其中 524「源站响应超时」语义同 504）。
+// 共同点：请求未到达应用、或响应未消费任何字节，重放 POST 安全；错误页必为 HTML。
+// 应用层故障（500 等）不在其列——重试确定性的 bug 毫无意义，保持原样透传。
+func isGatewayFailure(code int) bool {
+	switch code {
+	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	}
+	return code >= 520 && code <= 526
+}
+
+// forwardWithRetry 主循环骨架：429 无限重试（分类驱动退避）；网关层 5xx 有限重试，
+// 耗尽后拦截包装（见 retryGatewayFailure / wrapGatewayFailure）；其余状态码原样返回。
 func forwardWithRetry(ctx context.Context, upstreamURL string, bodyBytes []byte,
 	originalHeader http.Header, cfg *Config, logger *Logger, reqID string, client *http.Client) (*http.Response, error) {
 
 	attempt := 0
 	rampIndex := 0
-	retry5xxCount := 0 // 502/503/504 的已用重试次数，独立于 429 的无限重试
+	retry5xxCount := 0 // 502/503/504 + Cloudflare 52x 的已用重试次数，独立于 429 的无限重试
 
 	for {
 		attempt++
@@ -494,6 +595,11 @@ func forwardWithRetry(ctx context.Context, upstreamURL string, bodyBytes []byte,
 		copyHeader(req.Header, originalHeader)
 		req.Header.Del("Host")
 		req.Header.Del("Content-Length")
+		req.Header.Del("Expect") // RFC 7231：代理不得转发 Expect，否则每次重试白等 1s ExpectContinueTimeout
+		// 客户端自带 Accept-Encoding 时 Transport 不透明解压，429 分类 / 5xx HTML 检测拿到的会是压缩字节
+		// （压缩的配额耗尽 429 → 无限重试；压缩的 524 HTML → 漏到 agent）。删掉后 Transport 自行协商
+		// gzip 并透明解压，网关始终读到明文。
+		req.Header.Del("Accept-Encoding")
 		delHopByHop(req.Header)
 		// Authorization 已在 originalHeader 中，copyHeader 已透传。
 
@@ -510,101 +616,120 @@ func forwardWithRetry(ctx context.Context, upstreamURL string, bodyBytes []byte,
 			return nil, err
 		}
 
-		if resp.StatusCode != http.StatusTooManyRequests {
-			// 502/503/504：按 max5xxRetries 有限重试；耗尽后拦截 HTML 包装为 OpenAI 兼容 JSON。
-			if resp.StatusCode == http.StatusBadGateway ||
-				resp.StatusCode == http.StatusServiceUnavailable ||
-				resp.StatusCode == http.StatusGatewayTimeout {
+		if resp.StatusCode == http.StatusTooManyRequests {
+			bodySnippet, truncated, err := readLimited(resp.Body, max429BodyBytes)
+			if err != nil && err != io.EOF { // 读体中断时 snippet 可能缺关键 pattern，留痕便于排障
+				logger.Warn("req=%s attempt=%d upstream body read error: %v", reqID, attempt, err)
+			}
+			resp.Body.Close()
 
-				bodySnippet, _ := readLimited(resp.Body, max429BodyBytes)
-				resp.Body.Close()
+			class := classify(bodySnippet, resp.Header, cfg)
+			logger.Info("req=%s attempt=%d status=429 class=%v retry_after=%q upstream=%s",
+				reqID, attempt, class, resp.Header.Get("Retry-After"), upstreamURL)
 
-				if retry5xxCount < cfg.Max5xxRetries {
-					retry5xxCount++
-					ramp := &cfg.NormalRamp
-					var capped time.Duration
-					if ra := parseRetryAfter(resp.Header.Get("Retry-After")); ra > 0 {
-						capDelay := time.Duration(maxInt(ramp.DelaysMs)) * time.Millisecond *
-							time.Duration(cfg.RetryAfterCapRatio)
-						capped = ra
-						if capped > capDelay {
-							capped = capDelay
-						}
-					}
-					rampDelay := computeRampDelay(ramp, rampIndex)
-					delay := max(capped, rampDelay) // Retry-After 是下限；max 为 Go 1.21+ 内建
-					rampIndex++                     // 与 429 共享，保持退避曲线连续
-
-					logger.Warn("req=%s attempt=%d status=%d final=5xx_retry capped_ms=%d ramp_ms=%d sleep_ms=%d before_attempt=%d",
-						reqID, attempt, resp.StatusCode, capped.Milliseconds(), rampDelay.Milliseconds(),
-						delay.Milliseconds(), attempt+1)
-					if !sleepWithContext(ctx, delay) {
-						return nil, ctx.Err()
-					}
-					continue
+			if class == ClassQuotaExhausted {
+				if truncated { // 命中截断上限：透传副本可能不再是合法 JSON
+					logger.Warn("req=%s quota_exhausted body truncated at %d bytes", reqID, max429BodyBytes)
 				}
-
-				logger.Info("req=%s attempt=%d status=%d retries_5xx_used=%d final=5xx_intercept",
-					reqID, attempt, resp.StatusCode, retry5xxCount)
-				lower := strings.ToLower(string(bodySnippet))
-				if strings.Contains(lower, "<html") || strings.Contains(lower, "<!doctype html") {
-					// HTML 错误页会令 OpenAI 兼容 SDK 解析崩溃，包装为 JSON。
-					errorJSON := fmt.Sprintf(`{"error": {"message": "Upstream returned %d with an HTML error page; intercepted and wrapped by llm-retry-gateway.", "type": "upstream_error"}}`, resp.StatusCode)
-					resp = buildSyntheticResponse(resp, []byte(errorJSON))
-					resp.Header.Set("Content-Type", "application/json; charset=utf-8")
-					logger.Info("req=%s final=5xx_wrapped", reqID)
-				} else {
-					// JSON / 纯文本：原样透传。
-					resp = buildSyntheticResponse(resp, bodySnippet)
-				}
-				return resp, nil
+				logger.Info("req=%s quota_exhausted final=passthrough", reqID)
+				return buildSyntheticResponse(resp, bodySnippet), nil
 			}
 
-			logger.Info("req=%s attempt=%d status=%d final=ok", reqID, attempt, resp.StatusCode)
-			return resp, nil
-		}
+			ramp := rampFor(class, cfg)
+			capped := capRetryAfter(resp.Header.Get("Retry-After"), ramp, cfg.RetryAfterCapRatio)
+			rampDelay := computeRampDelay(ramp, rampIndex)
+			minDelayMs := slices.Min(ramp.DelaysMs)
+			delay := decideDelay(capped, rampDelay, minDelayMs, ramp.JitterRatio, cfg.SmallRetryAfterFixed)
+			rampIndex++ // 无论是否使用 Retry-After 都递增
 
-		bodySnippet, _ := readLimited(resp.Body, max429BodyBytes)
-		resp.Body.Close()
-
-		class := classify(bodySnippet, resp.Header, cfg)
-		logger.Info("req=%s attempt=%d status=429 class=%v retry_after=%q upstream=%s",
-			reqID, attempt, class, resp.Header.Get("Retry-After"), upstreamURL)
-
-		if class == ClassQuotaExhausted {
-			logger.Info("req=%s quota_exhausted final=passthrough", reqID)
-			return buildSyntheticResponse(resp, bodySnippet), nil
-		}
-
-		ramp := rampFor(class, cfg)
-		var capped time.Duration
-		if ra := parseRetryAfter(resp.Header.Get("Retry-After")); ra > 0 {
-			capDelay := time.Duration(maxInt(ramp.DelaysMs)) * time.Millisecond *
-				time.Duration(cfg.RetryAfterCapRatio)
-			capped = ra
-			if capped > capDelay {
-				capped = capDelay
+			logger.Info("req=%s attempt=%d sleep_ms=%d small_ra_fixed=%v capped_ms=%d ramp_ms=%d min_ms=%d before_attempt=%d",
+				reqID, attempt, delay.Milliseconds(), cfg.SmallRetryAfterFixed,
+				capped.Milliseconds(), rampDelay.Milliseconds(), minDelayMs, attempt+1)
+			if !sleepWithContext(ctx, delay) {
+				return nil, ctx.Err()
 			}
+			continue
 		}
-		rampDelay := computeRampDelay(ramp, rampIndex)
-		minDelayMs := minInt(ramp.DelaysMs)
-		delay := decideDelay(capped, rampDelay, minDelayMs, ramp.JitterRatio, cfg.SmallRetryAfterFixed)
-		rampIndex++ // 无论是否使用 Retry-After 都递增
 
-		logger.Info("req=%s attempt=%d sleep_ms=%d small_ra_fixed=%v capped_ms=%d ramp_ms=%d min_ms=%d before_attempt=%d",
-			reqID, attempt, delay.Milliseconds(), cfg.SmallRetryAfterFixed,
-			capped.Milliseconds(), rampDelay.Milliseconds(), minDelayMs, attempt+1)
-		if !sleepWithContext(ctx, delay) {
-			return nil, ctx.Err()
+		// 链路层网关错误（502/503/504 + Cloudflare 52x）：按 max5xxRetries 有限重试，
+		// 耗尽后拦截 HTML 包装为 OpenAI 兼容 JSON。判定见 isGatewayFailure。
+		if isGatewayFailure(resp.StatusCode) {
+			bodySnippet, truncated, err := readLimited(resp.Body, max429BodyBytes)
+			if err != nil && err != io.EOF {
+				logger.Warn("req=%s attempt=%d upstream body read error: %v", reqID, attempt, err)
+			}
+			resp.Body.Close()
+
+			retried, err := retryGatewayFailure(ctx, resp, &rampIndex, &retry5xxCount, cfg, logger, reqID, attempt)
+			if err != nil {
+				return nil, err
+			}
+			if retried {
+				continue
+			}
+			return wrapGatewayFailure(resp, bodySnippet, truncated, logger, reqID), nil
 		}
+
+		logger.Info("req=%s attempt=%d status=%d final=ok", reqID, attempt, resp.StatusCode)
+		return resp, nil
 	}
+}
+
+// retryGatewayFailure 决定网关错误是否继续重试：额度未用尽则按 normalRamp 退避
+// （Retry-After 封顶后作下限，rampIndex 与 429 共享保持退避曲线连续），睡眠后返回 true；
+// 额度耗尽记 final=5xx_intercept 并返回 false，由调用方走拦截包装。
+func retryGatewayFailure(ctx context.Context, resp *http.Response, rampIndex, retry5xxCount *int,
+	cfg *Config, logger *Logger, reqID string, attempt int) (bool, error) {
+	if *retry5xxCount >= cfg.Max5xxRetries {
+		logger.Info("req=%s attempt=%d status=%d retries_5xx_used=%d final=5xx_intercept",
+			reqID, attempt, resp.StatusCode, *retry5xxCount)
+		return false, nil
+	}
+
+	*retry5xxCount++
+	ramp := &cfg.NormalRamp
+	capped := capRetryAfter(resp.Header.Get("Retry-After"), ramp, cfg.RetryAfterCapRatio)
+	rampDelay := computeRampDelay(ramp, *rampIndex)
+	delay := max(capped, rampDelay) // Retry-After 是下限；max 为 Go 1.21+ 内建
+	(*rampIndex)++                  // 与 429 共享，保持退避曲线连续
+
+	logger.Warn("req=%s attempt=%d status=%d final=5xx_retry capped_ms=%d ramp_ms=%d sleep_ms=%d before_attempt=%d",
+		reqID, attempt, resp.StatusCode, capped.Milliseconds(), rampDelay.Milliseconds(),
+		delay.Milliseconds(), attempt+1)
+	if !sleepWithContext(ctx, delay) {
+		return false, ctx.Err()
+	}
+	return true, nil
+}
+
+// wrapGatewayFailure 在 5xx 重试耗尽后生成最终响应：HTML 错误页会令 OpenAI 兼容 SDK
+// 解析崩溃，包装为 JSON 并覆写 Content-Type、摘掉 Content-Encoding（新 body 是明文）；
+// JSON / 纯文本以 64KB 截断副本透传。
+func wrapGatewayFailure(resp *http.Response, bodySnippet []byte, truncated bool, logger *Logger, reqID string) *http.Response {
+	lower := strings.ToLower(string(bodySnippet))
+	if strings.Contains(lower, "<html") || strings.Contains(lower, "<!doctype html") {
+		errorJSON := fmt.Sprintf(`{"error": {"message": "Upstream returned %d with an HTML error page; intercepted and wrapped by llm-retry-gateway.", "type": "upstream_error"}}`, resp.StatusCode)
+		resp = buildSyntheticResponse(resp, []byte(errorJSON))
+		resp.Header.Set("Content-Type", "application/json; charset=utf-8")
+		resp.Header.Del("Content-Encoding") // 新 body 是明文 JSON，原压缩标注必须摘掉
+		logger.Info("req=%s final=5xx_wrapped", reqID)
+		return resp
+	}
+	if truncated { // 非 HTML 且命中截断上限：透传副本可能不完整
+		logger.Warn("req=%s 5xx body truncated at %d bytes", reqID, max429BodyBytes)
+	}
+	return buildSyntheticResponse(resp, bodySnippet)
 }
 
 func buildSyntheticResponse(orig *http.Response, bodyBytes []byte) *http.Response {
 	h := orig.Header.Clone()
 	h.Del("Transfer-Encoding")
 	h.Set("Content-Length", strconv.Itoa(len(bodyBytes)))
-	// 不删 Content-Encoding / Content-Type / Retry-After（端到端头，见 §10.3）。
+	// 不删 Content-Encoding / Content-Type / Retry-After（端到端头）。
+	// 合成响应只出现在「网关已经判定重试无意义」时（配额耗尽 / 5xx 额度用尽），
+	// 用 x-should-retry: false 告诉 SDK 别再重发——否则 openai / anthropic SDK 会按 429/5xx
+	// 各自再重试 max_retries 次，把网关刚花完的等待时间再乘几倍。
+	h.Set("X-Should-Retry", "false")
 	return &http.Response{
 		Status:        orig.Status,
 		StatusCode:    orig.StatusCode,
@@ -690,22 +815,26 @@ func classify(bodyBytes []byte, headers http.Header, cfg *Config) Classification
 	return ClassUnclassified
 }
 
-func readLimited(body io.Reader, limit int) ([]byte, error) {
-	buf := make([]byte, 0, 1024)
+// readLimited 最多读 limit 字节；多读 1 字节以区分「恰好 limit 长」与「被截断」（truncated）。
+func readLimited(body io.Reader, limit int) (buf []byte, truncated bool, err error) {
+	buf = make([]byte, 0, min(limit, 1024))
 	tmp := make([]byte, 1024)
-	for len(buf) < limit {
-		n, err := body.Read(tmp[:min(len(tmp), limit-len(buf))])
+	for len(buf) <= limit {
+		n, readErr := body.Read(tmp[:min(len(tmp), limit+1-len(buf))])
 		if n > 0 {
 			buf = append(buf, tmp[:n]...)
 		}
-		if err == io.EOF {
+		if readErr == io.EOF {
 			break
 		}
-		if err != nil {
-			return buf, err
+		if readErr != nil {
+			return buf, len(buf) > limit, readErr
 		}
 	}
-	return buf, nil
+	if len(buf) > limit {
+		return buf[:limit], true, nil
+	}
+	return buf, false, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -755,6 +884,22 @@ func parseRetryAfter(v string) time.Duration {
 		return d
 	}
 	return 0
+}
+
+// capRetryAfter 解析 Retry-After 并封顶为 max(delaysMs) × capRatio；429 与 5xx 重试共用，
+// 抽取以免同一段计算在两个分支各写一遍。
+// 无有效值返回 0，调用方以 max(capped, rampDelay) 兜底为纯 ramp 延迟。
+func capRetryAfter(retryAfter string, ramp *RampConfig, capRatio int) time.Duration {
+	ra := parseRetryAfter(retryAfter)
+	if ra <= 0 {
+		return 0
+	}
+	capDelay := time.Duration(slices.Max(ramp.DelaysMs)) * time.Millisecond *
+		time.Duration(capRatio)
+	if capDelay <= 0 { // 极端 capRatio 使整型溢出为负时不封顶，保住 Retry-After 下限语义
+		return ra
+	}
+	return min(ra, capDelay)
 }
 
 // ---------------------------------------------------------------------------
@@ -832,26 +977,7 @@ func writeJSONError(w http.ResponseWriter, code int, msg string) {
 
 func newRequestID() string {
 	b := make([]byte, 4)
-	crand.Read(b)
+	// 失败即系统熵源不可用，属灾难性环境问题；reqID 仅用于日志关联，忽略之。
+	_, _ = crand.Read(b)
 	return fmt.Sprintf("%x", b)
-}
-
-func minInt(xs []int) int {
-	m := xs[0]
-	for _, v := range xs[1:] {
-		if v < m {
-			m = v
-		}
-	}
-	return m
-}
-
-func maxInt(xs []int) int {
-	m := xs[0]
-	for _, v := range xs[1:] {
-		if v > m {
-			m = v
-		}
-	}
-	return m
 }

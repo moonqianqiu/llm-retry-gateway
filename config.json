@@ -1,8 +1,13 @@
 {
   "listen": "127.0.0.1:18888",
   "allowHttp": false,
-  "allowedUpstreamHosts": [],
-  "maxBodyBytes": 262144,
+  "allowedUpstreamHosts": [
+    "developer.amd.com.cn",
+    "token.sensenova.cn",
+    "api.vsllm.cc",
+    "cn.vsllm.cc"
+  ],
+  "maxBodyBytes": 16777216,
   "logLevel": "info",
   "normalRamp": {
     "delaysMs": [2000, 2000, 3000, 3000, 3000, 4500, 4500, 6750, 10000],
@@ -13,9 +18,10 @@
     "jitterRatio": 0.25
   },
   "retryAfterCapRatio": 4,
-  "responseHeaderTimeoutSec": 65,
+  "responseHeaderTimeoutSec": 120,
+  "nonStreamResponseHeaderTimeoutSec": 600,
   "smallRetryAfterFixed": false,
-  "max5xxRetries": 0,
+  "max5xxRetries": 5,
   "quotaExhaustedPatterns": [
     "credit_balance_exhausted",
     "organization_usage_limit_exceeded",

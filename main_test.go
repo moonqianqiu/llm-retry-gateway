@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -31,11 +34,17 @@ func testConfig() *Config {
 	return cfg
 }
 
+// startGateway 测试专用 10s 超时（流式 / 非流式同值），与生产配置解耦。
 func startGateway(t *testing.T, cfg *Config) *httptest.Server {
 	t.Helper()
-	client := newHTTPClient(10 * time.Second) // 测试专用 10s 超时，与生产配置解耦
+	return startGatewayWith(t, cfg, newUpstreamClients(10*time.Second, 10*time.Second))
+}
+
+// startGatewayWith 自定义上游 client，用于验证流式 / 非流式的超时选择。
+func startGatewayWith(t *testing.T, cfg *Config, clients *upstreamClients) *httptest.Server {
+	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		handle(w, r, cfg, testLogger(), client)
+		handle(w, r, cfg, testLogger(), clients)
 	}))
 }
 
@@ -123,6 +132,39 @@ func TestExtractUpstreamURL_HTTP2Fallback(t *testing.T) {
 	}
 	if u.Hostname() != "api.openai.com" {
 		t.Fatalf("bad host: %q", u.Hostname())
+	}
+}
+
+func TestIsRetryPath(t *testing.T) {
+	for _, p := range []string{
+		"/v1/chat/completions", "/chat/completions", "/v1/responses", "/v1/messages",
+		"/v1/chat/completions/", "/api/v1/responses/",
+	} {
+		if !isRetryPath(p) {
+			t.Errorf("isRetryPath(%q) = false, want true", p)
+		}
+	}
+	for _, p := range []string{
+		"/v1/models", "/v1/embeddings", "/v1/messages/count_tokens", "/responses/resp_123", "/", "",
+	} {
+		if isRetryPath(p) {
+			t.Errorf("isRetryPath(%q) = true, want false", p)
+		}
+	}
+}
+
+func TestIsStreamRequest(t *testing.T) {
+	yes := []string{`{"stream":true}`, `{"model":"x","stream":true}`, `{"model":"x", "stream": true}`}
+	no := []string{`{}`, `{"stream":false}`, `not json`, ``}
+	for _, b := range yes {
+		if !isStreamRequest([]byte(b)) {
+			t.Errorf("isStreamRequest(%s) = false, want true", b)
+		}
+	}
+	for _, b := range no {
+		if isStreamRequest([]byte(b)) {
+			t.Errorf("isStreamRequest(%s) = true, want false", b)
+		}
 	}
 }
 
@@ -264,6 +306,24 @@ func TestParseRetryAfter(t *testing.T) {
 	}
 }
 
+func TestCapRetryAfter(t *testing.T) {
+	ramp := &RampConfig{DelaysMs: []int{2000, 10000}, JitterRatio: 0}
+	if got := capRetryAfter("", ramp, 4); got != 0 {
+		t.Errorf("empty: got %v", got)
+	}
+	if got := capRetryAfter("7", ramp, 4); got != 7*time.Second {
+		t.Errorf("uncapped: got %v", got)
+	}
+	// max(delaysMs)=10000ms × capRatio 4 = 40s 封顶
+	if got := capRetryAfter("90", ramp, 4); got != 40*time.Second {
+		t.Errorf("capped: got %v", got)
+	}
+	// 极端 capRatio 使 capDelay 整型溢出为负 → 不封顶，保住 Retry-After 下限语义
+	if got := capRetryAfter("90", ramp, math.MaxInt64); got != 90*time.Second {
+		t.Errorf("overflow guard: got %v", got)
+	}
+}
+
 func TestSleepWithContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -314,10 +374,14 @@ func TestBuildSyntheticResponse(t *testing.T) {
 	orig.Header.Set("Transfer-Encoding", "chunked")
 	orig.Header.Set("Content-Encoding", "gzip")
 	orig.Header.Set("Retry-After", "30")
+	orig.Header.Set("X-Should-Retry", "true") // 上游让 SDK 重试；合成响应表示「网关已判定重试无意义」，必须覆写为 false
 
 	body := []byte(`{"error":{"code":"credit_balance_exhausted"}}`)
 	resp := buildSyntheticResponse(orig, body)
 
+	if got := resp.Header.Get("X-Should-Retry"); got != "false" {
+		t.Errorf("X-Should-Retry = %q, want false", got)
+	}
 	if got, want := resp.Header.Get("Content-Length"), strconv.Itoa(len(body)); got != want {
 		t.Errorf("Content-Length = %q, want %q", got, want)
 	}
@@ -353,7 +417,7 @@ func TestWriteJSONError(t *testing.T) {
 	}
 }
 
-func TestCopyHeaderAndMaxInt(t *testing.T) {
+func TestCopyHeaderAndNewRequestID(t *testing.T) {
 	src := http.Header{}
 	src.Add("X-Multi", "a")
 	src.Add("X-Multi", "b")
@@ -362,9 +426,6 @@ func TestCopyHeaderAndMaxInt(t *testing.T) {
 	if len(dst.Values("X-Multi")) != 2 {
 		t.Error("copyHeader lost multi-value header")
 	}
-	if maxInt([]int{1, 9, 3}) != 9 {
-		t.Error("maxInt")
-	}
 	if id := newRequestID(); len(id) != 8 {
 		t.Errorf("request ID length = %d, want 8", len(id))
 	}
@@ -372,13 +433,35 @@ func TestCopyHeaderAndMaxInt(t *testing.T) {
 
 func TestReadLimitedTruncates(t *testing.T) {
 	big := strings.Repeat("x", 200<<10)
-	got, err := readLimited(strings.NewReader(big), max429BodyBytes)
+	got, truncated, err := readLimited(strings.NewReader(big), max429BodyBytes)
 	if err != nil {
 		t.Fatalf("readLimited: %v", err)
 	}
 	if len(got) != max429BodyBytes {
 		t.Errorf("len = %d, want %d", len(got), max429BodyBytes)
 	}
+	if !truncated {
+		t.Error("over-limit body must report truncated=true")
+	}
+	// 恰好等于上限的 body 不算截断（否则日志会误报）
+	exact := strings.Repeat("x", max429BodyBytes)
+	got, truncated, err = readLimited(strings.NewReader(exact), max429BodyBytes)
+	if err != nil || len(got) != max429BodyBytes || truncated {
+		t.Errorf("exact-size body: len=%d truncated=%v err=%v", len(got), truncated, err)
+	}
+}
+
+// gzipString 压缩 s；测试辅助，失败只会是环境问题，直接 panic。
+func gzipString(s string) []byte {
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := zw.Write([]byte(s)); err != nil {
+		panic(err)
+	}
+	if err := zw.Close(); err != nil {
+		panic(err)
+	}
+	return buf.Bytes()
 }
 
 // ---------------------------------------------------------------------------
@@ -399,18 +482,34 @@ func TestRepoConfigFileLoads(t *testing.T) {
 	if cfg.AllowHttp {
 		t.Error("shipped config must default allowHttp to false")
 	}
-	if cfg.Listen != "127.0.0.1:18888" || cfg.MaxBodyBytes != 262144 || cfg.RetryAfterCapRatio != 4 {
+	if cfg.Listen != "127.0.0.1:18888" || cfg.MaxBodyBytes != 16777216 || cfg.RetryAfterCapRatio != 4 {
 		t.Errorf("shipped config drifted: %+v", cfg)
 	}
-	// 新增字段的 shipped 默认值守卫（防止 config.json 漂移未同步测试）
-	if cfg.ResponseHeaderTimeoutSec != 65 {
-		t.Errorf("shipped config responseHeaderTimeoutSec = %d, want 65", cfg.ResponseHeaderTimeoutSec)
+	// shipped 默认值守卫（防止 config.json 漂移未同步测试）。
+	// responseHeaderTimeoutSec=120：须覆盖 Cloudflare ~100s 才回 524 的场景；
+	// max5xxRetries=5：按实测公益站 20–30s 单次尝试，6 次最坏 ~230s，openai SDK 默认 600s 内。
+	if cfg.ResponseHeaderTimeoutSec != 120 {
+		t.Errorf("shipped config responseHeaderTimeoutSec = %d, want 120", cfg.ResponseHeaderTimeoutSec)
+	}
+	// nonStreamResponseHeaderTimeoutSec=600：非流式要等整段生成完才出响应头，与 openai SDK 默认 600s 对齐
+	if cfg.NonStreamResponseHeaderTimeoutSec != 600 {
+		t.Errorf("shipped config nonStreamResponseHeaderTimeoutSec = %d, want 600", cfg.NonStreamResponseHeaderTimeoutSec)
 	}
 	if cfg.SmallRetryAfterFixed {
 		t.Error("shipped config smallRetryAfterFixed must be false")
 	}
-	if cfg.Max5xxRetries != 0 {
-		t.Errorf("shipped config max5xxRetries = %d, want 0", cfg.Max5xxRetries)
+	if cfg.Max5xxRetries != 5 {
+		t.Errorf("shipped config max5xxRetries = %d, want 5", cfg.Max5xxRetries)
+	}
+	// shipped 白名单守卫：增删上游域名时同步 config.json 与 README
+	gotHosts := map[string]bool{}
+	for _, h := range cfg.AllowedUpstreamHosts {
+		gotHosts[h] = true
+	}
+	for _, h := range []string{"developer.amd.com.cn", "token.sensenova.cn", "api.vsllm.cc", "cn.vsllm.cc"} {
+		if !gotHosts[h] {
+			t.Errorf("shipped allowedUpstreamHosts missing %q (got %v)", h, cfg.AllowedUpstreamHosts)
+		}
 	}
 }
 
@@ -428,6 +527,11 @@ func TestValidateConfigRejects(t *testing.T) {
 		{"jitter > 1", func(c *Config) { c.AmbiguousRamp.JitterRatio = 1.5 }},
 		{"responseHeaderTimeoutSec=0", func(c *Config) { c.ResponseHeaderTimeoutSec = 0 }},
 		{"max5xxRetries=-1", func(c *Config) { c.Max5xxRetries = -1 }},
+		{"nonStreamResponseHeaderTimeoutSec=-1", func(c *Config) { c.NonStreamResponseHeaderTimeoutSec = -1 }},
+		{"whitelist with scheme", func(c *Config) { c.AllowedUpstreamHosts = []string{"https://api.example.com"} }},
+		{"whitelist with path", func(c *Config) { c.AllowedUpstreamHosts = []string{"api.example.com/v1"} }},
+		{"whitelist empty entry", func(c *Config) { c.AllowedUpstreamHosts = []string{"", "api.example.com"} }},
+		{"unknown logLevel", func(c *Config) { c.LogLevel = "inof" }},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -443,6 +547,18 @@ func TestValidateConfigRejects(t *testing.T) {
 func TestLoadConfig_MissingFileIsFatal(t *testing.T) {
 	if _, err := loadConfig("definitely-missing-config.json"); err == nil {
 		t.Error("missing config must return an error, not silently fall back to defaults")
+	}
+}
+
+func TestLoadConfig_UnknownKeyRejects(t *testing.T) {
+	dir := t.TempDir()
+	path := dir + "/config.json"
+	// maxBodySize 是拼写错误（正确键为 maxBodyBytes）——未知键必须启动即报错，不静默忽略
+	if err := os.WriteFile(path, []byte(`{"listen":"127.0.0.1:19999","maxBodySize":999}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadConfig(path); err == nil {
+		t.Error("unknown config key must fail loudly, not be silently ignored")
 	}
 }
 
@@ -462,8 +578,11 @@ func TestLoadConfig_EnvOverride(t *testing.T) {
 		t.Errorf("env override failed: listen=%q level=%q", cfg.Listen, cfg.LogLevel)
 	}
 	// 未出现在 JSON 里的字段保留默认值
-	if cfg.MaxBodyBytes != 262144 {
+	if cfg.MaxBodyBytes != 16777216 {
 		t.Errorf("defaults lost: maxBodyBytes=%d", cfg.MaxBodyBytes)
+	}
+	if cfg.NonStreamResponseHeaderTimeoutSec != 600 {
+		t.Errorf("defaults lost: nonStreamResponseHeaderTimeoutSec=%d", cfg.NonStreamResponseHeaderTimeoutSec)
 	}
 }
 
@@ -471,11 +590,49 @@ func TestLoadConfig_EnvOverride(t *testing.T) {
 // 15. 端到端
 // ---------------------------------------------------------------------------
 
+// e2ePost 起 upstream + 网关，POST body 到 path 并读完响应（两个 server 由 t.Cleanup 关闭）。
+// 请求带 openai SDK（httpx）同款的 Accept-Encoding，让压缩相关的回归对所有用例生效。
+func e2ePost(t *testing.T, cfg *Config, upstream http.HandlerFunc, path, body string) (int, http.Header, []byte) {
+	t.Helper()
+	up := httptest.NewServer(upstream)
+	t.Cleanup(up.Close)
+	gw := startGateway(t, cfg)
+	t.Cleanup(gw.Close)
+
+	req, err := http.NewRequest(http.MethodPost, gatewayTarget(gw, up, path), strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept-Encoding", "gzip, deflate")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	defer resp.Body.Close()
+	got, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, resp.Header, got
+}
+
+// parseUpstreamError 解析网关包装出的 OpenAI 兼容错误体，返回 message 与 type。
+func parseUpstreamError(t *testing.T, body []byte) (message, typ string) {
+	t.Helper()
+	var parsed struct {
+		Error struct {
+			Message string `json:"message"`
+			Type    string `json:"type"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		t.Fatalf("body is not valid JSON: %v; body = %q", err, body)
+	}
+	return parsed.Error.Message, parsed.Error.Type
+}
+
 func TestE2E_RetryThenSuccess(t *testing.T) {
 	var calls int32
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		n := atomic.AddInt32(&calls, 1)
-		if n <= 2 {
+	status, _, body := e2ePost(t, testConfig(), func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt32(&calls, 1) <= 2 {
 			w.WriteHeader(http.StatusTooManyRequests)
 			_, _ = w.Write([]byte(`{"error":{"type":"rate_limit_exceeded"}}`))
 			return
@@ -483,23 +640,10 @@ func TestE2E_RetryThenSuccess(t *testing.T) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("data: ok\n\n"))
-	}))
-	defer upstream.Close()
+	}, "/v1/chat/completions", `{"model":"gpt-4o-mini"}`)
 
-	cfg := testConfig()
-	gw := startGateway(t, cfg)
-	defer gw.Close()
-
-	resp, err := http.Post(gatewayTarget(gw, upstream, "/v1/chat/completions"),
-		"application/json", strings.NewReader(`{"model":"gpt-4o-mini"}`))
-	if err != nil {
-		t.Fatalf("post: %v", err)
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d, body = %q", resp.StatusCode, body)
+	if status != http.StatusOK {
+		t.Fatalf("status = %d, body = %q", status, body)
 	}
 	if string(body) != "data: ok\n\n" {
 		t.Errorf("body = %q", body)
@@ -511,41 +655,243 @@ func TestE2E_RetryThenSuccess(t *testing.T) {
 
 func TestE2E_QuotaExhaustedPassthrough(t *testing.T) {
 	var calls int32
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	status, h, body := e2ePost(t, testConfig(), func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&calls, 1)
 		w.Header().Set("Retry-After", "30")
 		w.Header().Set("Content-Encoding", "identity")
 		w.WriteHeader(http.StatusTooManyRequests)
 		_, _ = w.Write([]byte(`{"error":{"type":"insufficient_quota","code":"credit_balance_exhausted"}}`))
-	}))
-	defer upstream.Close()
+	}, "/v1/chat/completions", `{}`)
 
-	cfg := testConfig()
-	gw := startGateway(t, cfg)
-	defer gw.Close()
-
-	resp, err := http.Post(gatewayTarget(gw, upstream, "/v1/chat/completions"),
-		"application/json", strings.NewReader(`{}`))
-	if err != nil {
-		t.Fatal(err)
+	if status != http.StatusTooManyRequests {
+		t.Fatalf("status = %d", status)
 	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-
-	if resp.StatusCode != http.StatusTooManyRequests {
-		t.Fatalf("status = %d", resp.StatusCode)
-	}
-	if resp.Header.Get("Retry-After") != "30" {
+	if h.Get("Retry-After") != "30" {
 		t.Error("Retry-After not preserved")
 	}
-	if resp.Header.Get("Content-Encoding") != "identity" {
+	if h.Get("Content-Encoding") != "identity" {
 		t.Error("Content-Encoding must survive stage 2")
 	}
-	if got, want := resp.Header.Get("Content-Length"), strconv.Itoa(len(body)); got != want {
+	if got := h.Get("X-Should-Retry"); got != "false" {
+		t.Errorf("X-Should-Retry = %q, want false (配额耗尽，SDK 不得再重发)", got)
+	}
+	if got, want := h.Get("Content-Length"), strconv.Itoa(len(body)); got != want {
 		t.Errorf("Content-Length = %q, want %q", got, want)
 	}
 	if got := atomic.LoadInt32(&calls); got != 1 {
 		t.Errorf("quota exhausted must NOT retry, got %d calls", got)
+	}
+}
+
+func TestE2E_QuotaPassthroughTruncated(t *testing.T) {
+	// >64KB 的配额耗尽响应体按 max429BodyBytes 截断副本透传（README 已记录的限制）：
+	// Content-Length 按截断后长度重写，且不得重试。
+	bigBody := `{"error":{"type":"insufficient_quota","code":"credit_balance_exhausted","message":"` +
+		strings.Repeat("x", 80<<10) + `"}}`
+	var calls int32
+	status, h, body := e2ePost(t, testConfig(), func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		w.Header().Set("Retry-After", "30")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(bigBody))
+	}, "/v1/chat/completions", `{}`)
+
+	if status != http.StatusTooManyRequests {
+		t.Fatalf("status = %d", status)
+	}
+	if len(body) != max429BodyBytes {
+		t.Errorf("body len = %d, want truncated to %d", len(body), max429BodyBytes)
+	}
+	if got, want := h.Get("Content-Length"), strconv.Itoa(max429BodyBytes); got != want {
+		t.Errorf("Content-Length = %q, want %q", got, want)
+	}
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Errorf("quota exhausted must NOT retry, got %d calls", got)
+	}
+}
+
+// gzipIfAccepted：客户端声明接受 gzip 就回 gzip 压缩体（Content-Encoding: gzip），模拟真实上游 / CDN。
+// 载荷必须大到真的被压缩——gzip 对几十字节的输入是原样存储，压缩字节里仍含明文，用例会变成空测。
+func gzipIfAccepted(w http.ResponseWriter, r *http.Request, status int, body string) {
+	w.Header().Set("Content-Type", "text/html")
+	if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+		return
+	}
+	gz := gzipString(body)
+	if bytes.Contains(gz, []byte(body[:64])) {
+		panic("test payload is stored uncompressed by gzip; make it larger/repetitive")
+	}
+	w.Header().Set("Content-Encoding", "gzip")
+	w.WriteHeader(status)
+	_, _ = w.Write(gz)
+}
+
+// 真实 Cloudflare 错误页有几 KB，gzip 后不含任何明文标签。
+var cfLike524Page = "<!DOCTYPE html><html><head><title>upstream.example | 524: Timeout occurred</title></head><body>" +
+	strings.Repeat("<p>error code: 524</p>", 100) + "</body></html>"
+
+func TestE2E_Compressed429QuotaNotInfiniteRetry(t *testing.T) {
+	// openai SDK 默认带 Accept-Encoding；若网关原样转发，压缩的配额耗尽 429 永远分类不出
+	// ClassQuotaExhausted → 无限重试。网关必须让 Transport 透明解压后再分类。
+	quotaBody := `{"error":{"type":"insufficient_quota","code":"credit_balance_exhausted","message":"` +
+		strings.Repeat("Your credit balance is too low to access the API. ", 30) + `"}}`
+	var calls int32
+	status, _, body := e2ePost(t, testConfig(), func(w http.ResponseWriter, r *http.Request) {
+		// 兜底：若回归成无限重试，第 50 次后放行 200 让用例快速失败，而不是挂到 go test 超时。
+		if atomic.AddInt32(&calls, 1) > 50 {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		gzipIfAccepted(w, r, http.StatusTooManyRequests, quotaBody)
+	}, "/v1/chat/completions", `{}`)
+
+	if status != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, body = %q (compressed quota error must not loop)", status, body)
+	}
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Errorf("compressed quota_exhausted must NOT retry, got %d calls", got)
+	}
+}
+
+func TestE2E_Compressed5xxHTMLWrappedAsJSON(t *testing.T) {
+	// 主用例回归：gzip 压缩的 524 HTML 错误页也必须被包装成 JSON，不得漏到 agent。
+	status, h, body := e2ePost(t, testConfig(), func(w http.ResponseWriter, r *http.Request) {
+		gzipIfAccepted(w, r, 524, cfLike524Page)
+	}, "/v1/chat/completions", `{}`)
+
+	if status != 524 {
+		t.Fatalf("status = %d, want 524", status)
+	}
+	if ct := h.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Errorf("content-type = %q, want application/json", ct)
+	}
+	if ce := h.Get("Content-Encoding"); ce != "" {
+		t.Errorf("content-encoding = %q, must be stripped when wrapping to plain JSON", ce)
+	}
+	msg, typ := parseUpstreamError(t, body)
+	if typ != "upstream_error" || !strings.Contains(msg, "524") {
+		t.Errorf("wrapped error = (%q, %q), want upstream_error mentioning 524", msg, typ)
+	}
+	if got := h.Get("X-Should-Retry"); got != "false" {
+		t.Errorf("X-Should-Retry = %q, want false (网关已重试耗尽，SDK 不得再重发)", got)
+	}
+}
+
+// TestE2E_RetryPathsCovered：/responses、/messages 与带尾部斜杠的 chat 路径都走重试循环；
+// 转发给上游的路径（含尾部斜杠）保持原样。
+func TestE2E_RetryPathsCovered(t *testing.T) {
+	for _, path := range []string{"/v1/responses", "/v1/messages", "/v1/chat/completions/"} {
+		t.Run(path, func(t *testing.T) {
+			var calls int32
+			var seenPath string
+			status, _, body := e2ePost(t, testConfig(), func(w http.ResponseWriter, r *http.Request) {
+				seenPath = r.URL.Path
+				if atomic.AddInt32(&calls, 1) == 1 {
+					w.WriteHeader(http.StatusTooManyRequests)
+					_, _ = w.Write([]byte(`{"error":{"type":"rate_limit_exceeded"}}`))
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("data: ok\n\n"))
+			}, path, `{"model":"x","stream":true}`)
+
+			if status != http.StatusOK || string(body) != "data: ok\n\n" {
+				t.Fatalf("status = %d, body = %q", status, body)
+			}
+			if got := atomic.LoadInt32(&calls); got != 2 {
+				t.Errorf("upstream calls = %d, want 2 (one 429 retry then success)", got)
+			}
+			if seenPath != path {
+				t.Errorf("upstream path = %q, want %q", seenPath, path)
+			}
+		})
+	}
+}
+
+// TestE2E_NonStreamHeaderTimeout：流式请求用短的 responseHeaderTimeoutSec，非流式用
+// nonStreamResponseHeaderTimeoutSec。上游 300ms 才出响应头：流式（50ms 上限）被兜底成 502，
+// 非流式（3s 上限）正常拿到 200。
+func TestE2E_NonStreamHeaderTimeout(t *testing.T) {
+	slow := func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(300 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}
+	gw := startGatewayWith(t, testConfig(), newUpstreamClients(50*time.Millisecond, 3*time.Second))
+	defer gw.Close()
+	up := httptest.NewServer(http.HandlerFunc(slow))
+	defer up.Close()
+
+	streamReq, _ := http.NewRequest(http.MethodPost, gatewayTarget(gw, up, "/v1/messages"), strings.NewReader(`{"stream":true}`))
+	resp, err := http.DefaultClient.Do(streamReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Errorf("stream request: status = %d, want 502 (short timeout)", resp.StatusCode)
+	}
+	if resp.Header.Get("X-Should-Retry") != "" {
+		t.Error("network-error 502 must NOT carry X-Should-Retry: false; SDK retry stays as the safety net")
+	}
+
+	nonStreamReq, _ := http.NewRequest(http.MethodPost, gatewayTarget(gw, up, "/v1/messages"), strings.NewReader(`{"stream":false}`))
+	resp, err = http.DefaultClient.Do(nonStreamReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("non-stream request: status = %d, body = %q, want 200 (long timeout)", resp.StatusCode, body)
+	}
+}
+
+func TestE2E_ExpectHeaderStripped(t *testing.T) {
+	// RFC 7231：代理不得转发 Expect；否则上游请求会白等 ExpectContinueTimeout（1s）
+	var mu sync.Mutex
+	var gotExpects []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotExpects = append(gotExpects, r.Header.Get("Expect"))
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	gw := startGateway(t, testConfig())
+	defer gw.Close()
+
+	// chat 路径（重试循环）与 passthrough 路径都要剥掉 Expect
+	for _, path := range []string{"/v1/chat/completions", "/v1/models"} {
+		req, _ := http.NewRequest(http.MethodPost, gatewayTarget(gw, upstream, path),
+			strings.NewReader(`{"x":1}`))
+		req.Header.Set("Expect", "100-continue")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: status = %d, body = %q", path, resp.StatusCode, body)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(gotExpects) != 2 {
+		t.Fatalf("upstream saw %d requests, want 2", len(gotExpects))
+	}
+	for i, e := range gotExpects {
+		if e != "" {
+			t.Errorf("request %d: Expect header leaked to upstream: %q", i, e)
+		}
 	}
 }
 
@@ -572,7 +918,9 @@ func TestE2E_NetworkError502NoRetry(t *testing.T) {
 
 func TestE2E_5xxRetryThenSuccess(t *testing.T) {
 	var calls int32
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	cfg := testConfig()
+	cfg.Max5xxRetries = 1
+	status, _, body := e2ePost(t, cfg, func(w http.ResponseWriter, r *http.Request) {
 		if atomic.AddInt32(&calls, 1) == 1 {
 			w.Header().Set("Content-Type", "text/html")
 			w.WriteHeader(http.StatusBadGateway)
@@ -582,24 +930,10 @@ func TestE2E_5xxRetryThenSuccess(t *testing.T) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("data: ok\n\n"))
-	}))
-	defer upstream.Close()
+	}, "/v1/chat/completions", `{"model":"gpt-4o-mini"}`)
 
-	cfg := testConfig()
-	cfg.Max5xxRetries = 1
-	gw := startGateway(t, cfg)
-	defer gw.Close()
-
-	resp, err := http.Post(gatewayTarget(gw, upstream, "/v1/chat/completions"),
-		"application/json", strings.NewReader(`{"model":"gpt-4o-mini"}`))
-	if err != nil {
-		t.Fatalf("post: %v", err)
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d, body = %q", resp.StatusCode, body)
+	if status != http.StatusOK {
+		t.Fatalf("status = %d, body = %q", status, body)
 	}
 	if got := atomic.LoadInt32(&calls); got != 2 {
 		t.Errorf("upstream calls = %d, want 2 (one 502 retry then success)", got)
@@ -607,69 +941,103 @@ func TestE2E_5xxRetryThenSuccess(t *testing.T) {
 }
 
 func TestE2E_5xxHTMLWrappedAsJSON(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	status, h, body := e2ePost(t, testConfig(), func(w http.ResponseWriter, r *http.Request) { // Max5xxRetries 默认 0，不重试
 		w.Header().Set("Content-Type", "text/html")
 		w.WriteHeader(http.StatusGatewayTimeout)
 		_, _ = w.Write([]byte("<!DOCTYPE html><html><body>504 Gateway Timeout</body></html>"))
-	}))
-	defer upstream.Close()
+	}, "/v1/chat/completions", `{"model":"gpt-4o-mini"}`)
 
-	gw := startGateway(t, testConfig()) // Max5xxRetries 默认 0，不重试
-	defer gw.Close()
-
-	resp, err := http.Post(gatewayTarget(gw, upstream, "/v1/chat/completions"),
-		"application/json", strings.NewReader(`{"model":"gpt-4o-mini"}`))
-	if err != nil {
-		t.Fatalf("post: %v", err)
+	if status != http.StatusGatewayTimeout {
+		t.Fatalf("status = %d, want 504", status)
 	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-
-	if resp.StatusCode != http.StatusGatewayTimeout {
-		t.Fatalf("status = %d, want 504", resp.StatusCode)
-	}
-	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+	if ct := h.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
 		t.Errorf("content-type = %q, want application/json", ct)
 	}
-	var parsed struct {
-		Error struct {
-			Message string `json:"message"`
-			Type    string `json:"type"`
-		} `json:"error"`
+	msg, typ := parseUpstreamError(t, body)
+	if typ != "upstream_error" || !strings.Contains(msg, "504") {
+		t.Errorf("wrapped error = (%q, %q), want upstream_error mentioning 504", msg, typ)
 	}
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		t.Fatalf("body is not valid JSON: %v; body = %q", err, body)
-	}
-	if parsed.Error.Type != "upstream_error" {
-		t.Errorf("error.type = %q, want upstream_error", parsed.Error.Type)
-	}
-	if !strings.Contains(parsed.Error.Message, "504") {
-		t.Errorf("error.message = %q, want it to mention 504", parsed.Error.Message)
+}
+
+func TestE2E_524RetryAndWrap(t *testing.T) {
+	t.Run("retry then success", func(t *testing.T) {
+		var calls int32
+		cfg := testConfig()
+		cfg.Max5xxRetries = 1
+		status, _, body := e2ePost(t, cfg, func(w http.ResponseWriter, r *http.Request) {
+			if atomic.AddInt32(&calls, 1) == 1 {
+				w.Header().Set("Content-Type", "text/html")
+				w.WriteHeader(524)
+				_, _ = w.Write([]byte("<html><body>error code: 524</body></html>"))
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("data: ok\n\n"))
+		}, "/v1/chat/completions", `{"model":"gpt-4o-mini"}`)
+
+		if status != http.StatusOK {
+			t.Fatalf("status = %d, body = %q", status, body)
+		}
+		if got := atomic.LoadInt32(&calls); got != 2 {
+			t.Errorf("upstream calls = %d, want 2 (one 524 retry then success)", got)
+		}
+	})
+
+	t.Run("HTML wrapped as JSON when retries exhausted", func(t *testing.T) {
+		status, h, body := e2ePost(t, testConfig(), func(w http.ResponseWriter, r *http.Request) { // testConfig 走代码默认 Max5xxRetries=0，不重试
+			// 真实压缩的 HTML：包装后 body 是明文 JSON，上游的 Content-Encoding: gzip 必须被摘掉
+			gzipIfAccepted(w, r, 524, cfLike524Page)
+		}, "/v1/chat/completions", `{"model":"gpt-4o-mini"}`)
+
+		if status != 524 {
+			t.Fatalf("status = %d, want 524", status)
+		}
+		if ct := h.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+			t.Errorf("content-type = %q, want application/json", ct)
+		}
+		if ce := h.Get("Content-Encoding"); ce != "" {
+			t.Errorf("content-encoding = %q, must be stripped when wrapping to plain JSON", ce)
+		}
+		msg, typ := parseUpstreamError(t, body)
+		if typ != "upstream_error" || !strings.Contains(msg, "524") {
+			t.Errorf("wrapped error = (%q, %q), want upstream_error mentioning 524", msg, typ)
+		}
+	})
+}
+
+func TestE2E_52xFamilyWrappedAsJSON(t *testing.T) {
+	// 520–526 全段与 524 同路：耗尽（此处 Max5xxRetries=0 即首次）后 HTML 包装为 JSON。
+	// 分支入口（isGatewayFailure）由此验证；重试行为与 524 共享同一分支，由
+	// TestE2E_524RetryAndWrap/retry_then_success 覆盖。
+	for _, code := range []int{520, 521, 522, 523, 525, 526} {
+		t.Run(strconv.Itoa(code), func(t *testing.T) {
+			status, _, body := e2ePost(t, testConfig(), func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/html")
+				w.WriteHeader(code)
+				_, _ = w.Write([]byte("<html><body>error code: " + strconv.Itoa(code) + "</body></html>"))
+			}, "/v1/chat/completions", `{"model":"gpt-4o-mini"}`)
+
+			if status != code {
+				t.Errorf("status = %d, want %d", status, code)
+			}
+			if _, typ := parseUpstreamError(t, body); typ != "upstream_error" {
+				t.Errorf("type = %q, want upstream_error", typ)
+			}
+		})
 	}
 }
 
 func TestE2E_5xxJSONPassthrough(t *testing.T) {
 	const upstreamBody = `{"error":{"message":"upstream boom","code":502}}`
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	status, _, body := e2ePost(t, testConfig(), func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadGateway)
 		_, _ = w.Write([]byte(upstreamBody))
-	}))
-	defer upstream.Close()
+	}, "/v1/chat/completions", `{"model":"gpt-4o-mini"}`)
 
-	gw := startGateway(t, testConfig())
-	defer gw.Close()
-
-	resp, err := http.Post(gatewayTarget(gw, upstream, "/v1/chat/completions"),
-		"application/json", strings.NewReader(`{"model":"gpt-4o-mini"}`))
-	if err != nil {
-		t.Fatalf("post: %v", err)
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-
-	if resp.StatusCode != http.StatusBadGateway {
-		t.Fatalf("status = %d, want 502", resp.StatusCode)
+	if status != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", status)
 	}
 	if string(body) != upstreamBody {
 		t.Errorf("body = %q, want passthrough %q", body, upstreamBody)
@@ -786,18 +1154,56 @@ func TestE2E_ErrorCodes(t *testing.T) {
 	t.Run("413 body too large", func(t *testing.T) {
 		cfg := testConfig()
 		cfg.MaxBodyBytes = 64
-		gw := startGateway(t, cfg)
-		defer gw.Close()
-		resp, err := http.Post(gatewayTarget(gw, upstream, "/v1/chat/completions"),
-			"application/json", strings.NewReader(strings.Repeat("x", 200)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusRequestEntityTooLarge {
-			t.Errorf("status = %d", resp.StatusCode)
+		// 100KB 远超 64 上限：验证网关先排空剩余 body 再回 413（客户端读到 413 而非连接重置）
+		status, _, _ := e2ePost(t, cfg, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}, "/v1/chat/completions", strings.Repeat("x", 100<<10))
+		if status != http.StatusRequestEntityTooLarge {
+			t.Errorf("status = %d", status)
 		}
 	})
+}
+
+func TestE2E_HostHeaderCheck(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	gw := startGateway(t, testConfig())
+	defer gw.Close()
+
+	// 回环 Host（端口任意）应放行，请求正常走到上游
+	for _, host := range []string{"127.0.0.1", "localhost", "[::1]", "localhost:18888", "127.0.0.1:1"} {
+		req, _ := http.NewRequest(http.MethodGet, gatewayTarget(gw, upstream, "/v1/models"), nil)
+		req.Host = host
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("host %q: %v", host, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("host %q: status = %d, want 200", host, resp.StatusCode)
+		}
+	}
+
+	// 非回环 Host（rebinding 特征）→ 421，且必须命中精确匹配（localhost.evil.com ≠ localhost）
+	for _, host := range []string{"evil.com", "evil.com:18888", "internal.attacker.net", "localhost.evil.com"} {
+		req, _ := http.NewRequest(http.MethodGet, gw.URL+"/v1/models", nil)
+		req.Host = host
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("host %q: %v", host, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusMisdirectedRequest {
+			t.Errorf("host %q: status = %d, want 421", host, resp.StatusCode)
+		}
+		if !strings.Contains(string(body), "rebinding") {
+			t.Errorf("host %q: body = %q, want rebinding hint", host, body)
+		}
+	}
 }
 
 func TestE2E_RequestURIPreservesDoubleSlash(t *testing.T) {
