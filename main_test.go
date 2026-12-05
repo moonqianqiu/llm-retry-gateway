@@ -475,6 +475,14 @@ func TestDefaultConfigIsValid(t *testing.T) {
 	}
 }
 
+func TestValidateConfigAllowsUnlimited5xxRetries(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.Max5xxRetries = -1
+	if err := validateConfig(cfg); err != nil {
+		t.Fatalf("max5xxRetries=-1 (unlimited) must be valid: %v", err)
+	}
+}
+
 func TestRepoConfigFileLoads(t *testing.T) {
 	cfg, err := loadConfig("config.json")
 	if err != nil {
@@ -512,6 +520,19 @@ func TestRepoConfigFileLoads(t *testing.T) {
 			t.Errorf("shipped allowedUpstreamHosts missing %q (got %v)", h, cfg.AllowedUpstreamHosts)
 		}
 	}
+	// shipped 改写规则守卫：SenseNova 图片接口必须注入去水印字段，增删规则时同步 config.json 与 README
+	if len(cfg.RequestRules) != 1 {
+		t.Fatalf("shipped requestRules = %d, want 1", len(cfg.RequestRules))
+	}
+	rule := cfg.RequestRules[0]
+	if rule.Name != "sensenova-image-no-watermark" ||
+		rule.Match.UpstreamHost != "token.sensenova.cn" ||
+		rule.Match.Path != "/v1/images/generations" {
+		t.Errorf("shipped rule drifted: %+v", rule)
+	}
+	if string(rule.SetBody["watermark"]) != "false" || string(rule.SetBody["self_correction"]) != "true" {
+		t.Errorf("shipped rule injections drifted: %v", rule.SetBody)
+	}
 }
 
 func TestValidateConfigRejects(t *testing.T) {
@@ -527,7 +548,7 @@ func TestValidateConfigRejects(t *testing.T) {
 		{"zero delay", func(c *Config) { c.NormalRamp.DelaysMs = []int{0} }},
 		{"jitter > 1", func(c *Config) { c.AmbiguousRamp.JitterRatio = 1.5 }},
 		{"responseHeaderTimeoutSec=0", func(c *Config) { c.ResponseHeaderTimeoutSec = 0 }},
-		{"max5xxRetries=-1", func(c *Config) { c.Max5xxRetries = -1 }},
+		{"max5xxRetries=-2", func(c *Config) { c.Max5xxRetries = -2 }},
 		{"nonStreamResponseHeaderTimeoutSec=-1", func(c *Config) { c.NonStreamResponseHeaderTimeoutSec = -1 }},
 		{"whitelist with scheme", func(c *Config) { c.AllowedUpstreamHosts = []string{"https://api.example.com"} }},
 		{"whitelist with path", func(c *Config) { c.AllowedUpstreamHosts = []string{"api.example.com/v1"} }},
@@ -588,6 +609,182 @@ func TestLoadConfig_EnvOverride(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// 请求改写规则
+// ---------------------------------------------------------------------------
+
+// ruleConfig 在 testConfig 基础上挂载改写规则，避免每个用例重复三行赋值。
+func ruleConfig(rules ...RequestRule) *Config {
+	cfg := testConfig()
+	cfg.RequestRules = rules
+	return cfg
+}
+
+func TestValidateRequestRulesAccepts(t *testing.T) {
+	cfg := ruleConfig(
+		RequestRule{
+			Name:       "images",
+			Match:      RuleMatch{UpstreamHost: "token.sensenova.cn", Path: "/v1/images/generations", Method: "POST"},
+			SetBody:    map[string]json.RawMessage{"watermark": json.RawMessage("false")},
+			SetHeaders: map[string]string{"X-Test": "1"},
+		},
+		RequestRule{
+			Name:       "prefix-only",
+			Match:      RuleMatch{Path: "/v1/", PathMatch: "prefix"},
+			SetHeaders: map[string]string{"X-Test": "2"},
+		},
+	)
+	if err := validateConfig(cfg); err != nil {
+		t.Fatalf("valid rules rejected: %v", err)
+	}
+}
+
+func TestValidateRequestRulesRejects(t *testing.T) {
+	valid := func() RequestRule {
+		return RequestRule{
+			Name:    "r1",
+			Match:   RuleMatch{UpstreamHost: "api.example.com", Path: "/v1/images/generations", Method: "POST"},
+			SetBody: map[string]json.RawMessage{"watermark": json.RawMessage("false")},
+		}
+	}
+	cases := []struct {
+		name   string
+		mutate func(*RequestRule)
+	}{
+		{"empty name", func(r *RequestRule) { r.Name = "" }},
+		{"bad name charset", func(r *RequestRule) { r.Name = "has space" }},
+		{"empty match", func(r *RequestRule) { r.Match = RuleMatch{} }},
+		{"host with scheme", func(r *RequestRule) { r.Match.UpstreamHost = "https://api.example.com" }},
+		{"host with path", func(r *RequestRule) { r.Match.UpstreamHost = "api.example.com/v1" }},
+		{"path without slash", func(r *RequestRule) { r.Match.Path = "v1/images/generations" }},
+		{"bad pathMatch", func(r *RequestRule) { r.Match.PathMatch = "regex" }},
+		{"pathMatch without path", func(r *RequestRule) { r.Match.Path = ""; r.Match.PathMatch = "prefix" }},
+		{"method whitespace", func(r *RequestRule) { r.Match.Method = "P OST" }},
+		{"no injections", func(r *RequestRule) { r.SetBody = nil; r.SetHeaders = nil }},
+		{"empty body key", func(r *RequestRule) { r.SetBody = map[string]json.RawMessage{"": json.RawMessage("true")} }},
+		{"invalid JSON value", func(r *RequestRule) { r.SetBody = map[string]json.RawMessage{"x": json.RawMessage("{oops")} }},
+		{"forbidden header", func(r *RequestRule) { r.SetHeaders = map[string]string{"Content-Length": "1"} }},
+		{"accept-encoding header", func(r *RequestRule) { r.SetHeaders = map[string]string{"Accept-Encoding": "identity"} }},
+		{"invalid header name", func(r *RequestRule) { r.SetHeaders = map[string]string{"Bad Header": "x"} }},
+		{"header value CRLF", func(r *RequestRule) { r.SetHeaders = map[string]string{"X-Test": "a\r\nInjected: 1"} }},
+		{"duplicate header case", func(r *RequestRule) { r.SetHeaders = map[string]string{"X-Test": "1", "x-test": "2"} }},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			rule := valid()
+			c.mutate(&rule)
+			if err := validateConfig(ruleConfig(rule)); err == nil {
+				t.Error("expected validation error")
+			}
+		})
+	}
+}
+
+func TestValidateRequestRulesRejectsDuplicateName(t *testing.T) {
+	rule := RequestRule{
+		Name:       "dup",
+		Match:      RuleMatch{Path: "/v1/images/generations"},
+		SetHeaders: map[string]string{"X-Test": "1"},
+	}
+	cfg := ruleConfig(rule, rule)
+	if err := validateConfig(cfg); err == nil {
+		t.Error("duplicate rule name must fail validation")
+	}
+}
+
+func TestMatchRules(t *testing.T) {
+	rules := []RequestRule{
+		{Name: "host-only", Match: RuleMatch{UpstreamHost: "API.Example.com:443"}},
+		{Name: "prefix", Match: RuleMatch{Path: "/v1/images/", PathMatch: "prefix"}},
+		{Name: "suffix", Match: RuleMatch{Path: "/messages", PathMatch: "suffix"}},
+		{Name: "exact-method", Match: RuleMatch{Path: "/v1/images/generations", Method: "post"}},
+	}
+	cases := []struct {
+		name, host, path, method string
+		want                     []string
+	}{
+		{"host normalized", "api.example.com", "/v1/images/generations", "POST", []string{"host-only", "prefix", "exact-method"}},
+		{"path mismatch", "api.example.com", "/v1/chat/completions", "POST", []string{"host-only"}},
+		{"method mismatch", "api.example.com", "/v1/images/generations", "GET", []string{"host-only", "prefix"}},
+		{"suffix match", "other.example.com", "/v1/messages", "POST", []string{"suffix"}},
+		{"nothing matches", "other.example.com", "/v1/models", "GET", nil},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			matched := matchRules(rules, c.host, c.path, c.method)
+			got := make([]string, 0, len(matched))
+			for _, rule := range matched {
+				got = append(got, rule.Name)
+			}
+			if strings.Join(got, ",") != strings.Join(c.want, ",") {
+				t.Errorf("matched = %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
+func TestRewriteBody(t *testing.T) {
+	body := []byte(`{"watermark":true,"n":9007199254740993,"nested":{"a":1},"model":"m"}`)
+	rules := []*RequestRule{
+		{SetBody: map[string]json.RawMessage{
+			"watermark":       json.RawMessage("false"),
+			"self_correction": json.RawMessage("true"),
+		}},
+		{SetBody: map[string]json.RawMessage{"watermark": json.RawMessage("false")}}, // 后写覆盖前写
+	}
+	out, n, err := rewriteBody(body, rules)
+	if err != nil {
+		t.Fatalf("rewriteBody: %v", err)
+	}
+	if n != 3 {
+		t.Errorf("injected = %d, want 3", n)
+	}
+	var got map[string]json.RawMessage
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("rewritten body invalid: %v; %q", err, out)
+	}
+	if string(got["watermark"]) != "false" {
+		t.Errorf("watermark = %q, want false", got["watermark"])
+	}
+	if string(got["self_correction"]) != "true" {
+		t.Errorf("self_correction = %q, want true", got["self_correction"])
+	}
+	// RawMessage 原样保留未命中的值：大整数不丢精度、嵌套对象不被重新格式化
+	if string(got["n"]) != "9007199254740993" {
+		t.Errorf("n = %q, want exact 9007199254740993", got["n"])
+	}
+	if string(got["nested"]) != `{"a":1}` {
+		t.Errorf("nested = %q, want unchanged {\"a\":1}", got["nested"])
+	}
+	if string(got["model"]) != `"m"` {
+		t.Errorf("model = %q, want \"m\"", got["model"])
+	}
+}
+
+func TestRewriteBodyRejectsNonObject(t *testing.T) {
+	rules := []*RequestRule{{SetBody: map[string]json.RawMessage{"x": json.RawMessage("1")}}}
+	for _, body := range []string{`[]`, `"str"`, `123`, `not json`, ``} {
+		if _, _, err := rewriteBody([]byte(body), rules); err == nil {
+			t.Errorf("body %q: expected error for non-object JSON", body)
+		}
+	}
+}
+
+func TestApplyRuleHeadersOverwrites(t *testing.T) {
+	h := http.Header{}
+	h.Set("X-Rule", "client")
+	rules := []*RequestRule{
+		{SetHeaders: map[string]string{"X-Rule": "r1"}},
+		{SetHeaders: map[string]string{"X-Rule": "r2"}},
+	}
+	if n := applyRuleHeaders(h, rules); n != 2 {
+		t.Errorf("applied = %d, want 2", n)
+	}
+	if got := h.Values("X-Rule"); len(got) != 1 || got[0] != "r2" {
+		t.Errorf("X-Rule = %v, want single value r2", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
 // 端到端
 // ---------------------------------------------------------------------------
 
@@ -613,6 +810,26 @@ func e2ePost(t *testing.T, cfg *Config, upstream http.HandlerFunc, path, body st
 	defer resp.Body.Close()
 	got, _ := io.ReadAll(resp.Body)
 	return resp.StatusCode, resp.Header, got
+}
+
+// captureBodyUpstream 返回一个只记录最近一次请求体、回 200 的上游 handler 与读取函数，
+// 「命中规则但正文原样转发」类用例共用，省去各自复制 mutex。
+func captureBodyUpstream() (http.HandlerFunc, func() []byte) {
+	var mu sync.Mutex
+	var body []byte
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		body = b
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}
+	read := func() []byte {
+		mu.Lock()
+		defer mu.Unlock()
+		return body
+	}
+	return handler, read
 }
 
 // parseUpstreamError 解析网关包装出的 OpenAI 兼容错误体，返回 message 与 type。
@@ -1109,6 +1326,87 @@ func TestRetryNetworkFailureClientGone(t *testing.T) {
 	}
 }
 
+func TestHardRetryExhausted(t *testing.T) {
+	cases := []struct {
+		budget, used int
+		want         bool
+	}{
+		{0, 0, true},
+		{5, 4, false},
+		{5, 5, true},
+		{-1, 1000, false},
+	}
+	for _, c := range cases {
+		cfg := &Config{Max5xxRetries: c.budget}
+		if got := hardRetryExhausted(cfg, c.used); got != c.want {
+			t.Errorf("budget=%d used=%d: got %v, want %v", c.budget, c.used, got, c.want)
+		}
+	}
+}
+
+// TestRetryNetworkFailureUnlimited：-1 时预算永不耗尽，即使已重试 1000 次仍继续。
+func TestRetryNetworkFailureUnlimited(t *testing.T) {
+	cfg := testConfig()
+	cfg.Max5xxRetries = -1
+	rampIndex, hardRetries := 0, 1000
+
+	retried, err := retryNetworkFailure(context.Background(), io.ErrUnexpectedEOF, &rampIndex, &hardRetries, cfg, testLogger(), "req", 1)
+	if err != nil || !retried {
+		t.Fatalf("unlimited budget must keep retrying: retried=%v err=%v", retried, err)
+	}
+	if hardRetries != 1001 {
+		t.Errorf("hardRetries = %d, want 1001", hardRetries)
+	}
+}
+
+func TestRetryGatewayFailureUnlimited(t *testing.T) {
+	cfg := testConfig()
+	cfg.Max5xxRetries = -1
+	rampIndex, hardRetries := 0, 1000
+	resp := &http.Response{StatusCode: http.StatusGatewayTimeout, Header: http.Header{}}
+
+	retried, err := retryGatewayFailure(context.Background(), resp, &rampIndex, &hardRetries, cfg, testLogger(), "req", 1)
+	if err != nil || !retried {
+		t.Fatalf("unlimited budget must keep retrying: retried=%v err=%v", retried, err)
+	}
+	if hardRetries != 1001 {
+		t.Errorf("hardRetries = %d, want 1001", hardRetries)
+	}
+}
+
+func TestE2E_Unlimited5xxRetries(t *testing.T) {
+	var calls int32
+	cfg := testConfig()
+	cfg.Max5xxRetries = -1
+	status, _, body := e2ePost(t, cfg, failThenSSE(&calls, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte("plain 503"))
+	}, 7), "/v1/chat/completions", `{"model":"gpt-4o-mini"}`)
+
+	if status != http.StatusOK {
+		t.Fatalf("status = %d, body = %q", status, body)
+	}
+	if got := atomic.LoadInt32(&calls); got != 8 {
+		t.Errorf("upstream calls = %d, want 8 (7 retries beyond the old finite budget)", got)
+	}
+}
+
+func TestE2E_UnlimitedNetworkErrorRetries(t *testing.T) {
+	var calls int32
+	cfg := testConfig()
+	cfg.Max5xxRetries = -1
+	status, _, body := e2ePost(t, cfg, failThenSSE(&calls, func(w http.ResponseWriter, r *http.Request) {
+		dropConn(t, w)
+	}, 7), "/v1/chat/completions", `{"model":"gpt-4o-mini"}`)
+
+	if status != http.StatusOK {
+		t.Fatalf("status = %d, body = %q", status, body)
+	}
+	if got := atomic.LoadInt32(&calls); got != 8 {
+		t.Errorf("upstream calls = %d, want 8", got)
+	}
+}
+
 func TestE2E_52xFamilyWrappedAsJSON(t *testing.T) {
 	// 520–526 全段与 524 同路：耗尽（此处 Max5xxRetries=0 即首次）后 HTML 包装为 JSON。
 	// 分支入口（isGatewayFailure）由此验证；重试行为与 524 共享同一分支，由
@@ -1193,6 +1491,223 @@ func TestE2E_PassthroughNoRetry(t *testing.T) {
 	}
 	if gotCL <= 0 {
 		t.Errorf("upstream saw ContentLength=%d, want >0", gotCL)
+	}
+}
+
+func TestE2E_RewriteBodyOnRetryPath(t *testing.T) {
+	var mu sync.Mutex
+	var gotBody []byte
+	cfg := ruleConfig(RequestRule{
+		Name:  "force-no-watermark",
+		Match: RuleMatch{Path: "/v1/chat/completions", Method: "POST"},
+		SetBody: map[string]json.RawMessage{
+			"watermark":       json.RawMessage("false"),
+			"self_correction": json.RawMessage("true"),
+		},
+	})
+
+	status, _, body := e2ePost(t, cfg, func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		gotBody = b
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: ok\n\n"))
+	}, "/v1/chat/completions", `{"model":"m","watermark":true,"keep":"yes"}`)
+
+	if status != http.StatusOK || string(body) != "data: ok\n\n" {
+		t.Fatalf("status=%d body=%q", status, body)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	var got map[string]json.RawMessage
+	if err := json.Unmarshal(gotBody, &got); err != nil {
+		t.Fatalf("upstream body is not JSON: %v; %q", err, gotBody)
+	}
+	if string(got["watermark"]) != "false" {
+		t.Errorf("watermark = %q, want false (overwrite)", got["watermark"])
+	}
+	if string(got["self_correction"]) != "true" {
+		t.Errorf("self_correction = %q, want true", got["self_correction"])
+	}
+	if string(got["keep"]) != `"yes"` || string(got["model"]) != `"m"` {
+		t.Errorf("untouched fields lost: %q", gotBody)
+	}
+}
+
+func TestE2E_RewriteBodyOnPassthroughPath(t *testing.T) {
+	const upstreamResp = `{"created":1,"data":[]}`
+	var mu sync.Mutex
+	var gotBody []byte
+	var gotCL int64
+	cfg := ruleConfig(RequestRule{
+		Name:  "sensenova-image-no-watermark",
+		Match: RuleMatch{Path: "/v1/images/generations", Method: "POST"},
+		SetBody: map[string]json.RawMessage{
+			"watermark":       json.RawMessage("false"),
+			"self_correction": json.RawMessage("true"),
+		},
+	})
+
+	status, _, body := e2ePost(t, cfg, func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		gotBody = b
+		gotCL = r.ContentLength
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(upstreamResp))
+	}, "/v1/images/generations", `{"prompt":"cat","watermark":true}`)
+
+	if status != http.StatusOK || string(body) != upstreamResp {
+		t.Fatalf("status=%d body=%q", status, body)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	var got map[string]json.RawMessage
+	if err := json.Unmarshal(gotBody, &got); err != nil {
+		t.Fatalf("upstream body is not JSON: %v; %q", err, gotBody)
+	}
+	if string(got["watermark"]) != "false" || string(got["self_correction"]) != "true" {
+		t.Errorf("injection missing: %q", gotBody)
+	}
+	if string(got["prompt"]) != `"cat"` {
+		t.Errorf("prompt lost: %q", gotBody)
+	}
+	if gotCL != int64(len(gotBody)) || gotCL <= 0 {
+		t.Errorf("ContentLength = %d, want %d", gotCL, len(gotBody))
+	}
+}
+
+func TestE2E_RewriteHeadersOnBothPaths(t *testing.T) {
+	for _, path := range []string{"/v1/chat/completions", "/v1/images/generations"} {
+		t.Run(path, func(t *testing.T) {
+			var mu sync.Mutex
+			var got []string
+			cfg := ruleConfig(RequestRule{
+				Name:       "inject-header",
+				Match:      RuleMatch{Path: path},
+				SetHeaders: map[string]string{"X-Rule": "gateway"},
+			})
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				got = r.Header.Values("X-Rule")
+				mu.Unlock()
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer up.Close()
+			gw := startGateway(t, cfg)
+			defer gw.Close()
+
+			req, err := http.NewRequest(http.MethodPost, gatewayTarget(gw, up, path), strings.NewReader(`{"x":1}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("X-Rule", "client") // 同名头必须被覆盖，而不是追加
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			_, _ = io.ReadAll(resp.Body)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d", resp.StatusCode)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if len(got) != 1 || got[0] != "gateway" {
+				t.Errorf("upstream X-Rule = %v, want [gateway]", got)
+			}
+		})
+	}
+}
+
+func TestE2E_RewriteNoMatchLeavesBodyUntouched(t *testing.T) {
+	const sent = `{"watermark":true, "prompt":"cat"}`
+	cfg := ruleConfig(RequestRule{
+		Name:    "only-images",
+		Match:   RuleMatch{Path: "/v1/images/generations"},
+		SetBody: map[string]json.RawMessage{"watermark": json.RawMessage("false")},
+	})
+	upstream, gotBody := captureBodyUpstream()
+
+	status, _, _ := e2ePost(t, cfg, upstream, "/v1/embeddings", sent)
+
+	if status != http.StatusOK {
+		t.Fatalf("status = %d", status)
+	}
+	if got := gotBody(); string(got) != sent {
+		t.Errorf("body was rewritten without a matching rule: %q", got)
+	}
+}
+
+func TestE2E_RewriteBodyTooLargeForwardsUnchanged(t *testing.T) {
+	sent := strings.Repeat("x", 200)
+	cfg := ruleConfig(RequestRule{
+		Name:    "images",
+		Match:   RuleMatch{Path: "/v1/images/generations"},
+		SetBody: map[string]json.RawMessage{"watermark": json.RawMessage("false")},
+	})
+	cfg.MaxBodyBytes = 64 // 小于请求体：命中规则也必须放弃注入、原样转发
+	upstream, gotBody := captureBodyUpstream()
+
+	status, _, _ := e2ePost(t, cfg, upstream, "/v1/images/generations", sent)
+
+	if status != http.StatusOK {
+		t.Fatalf("status = %d", status)
+	}
+	got := gotBody()
+	if string(got) != sent {
+		t.Errorf("oversized body must be forwarded unchanged: got %d bytes, want %d", len(got), len(sent))
+	}
+}
+
+func TestE2E_RewriteNonJSONBodyForwardsUnchanged(t *testing.T) {
+	const sent = "not json"
+	cfg := ruleConfig(RequestRule{
+		Name:    "images",
+		Match:   RuleMatch{Path: "/v1/images/generations"},
+		SetBody: map[string]json.RawMessage{"watermark": json.RawMessage("false")},
+	})
+	upstream, gotBody := captureBodyUpstream()
+
+	status, _, _ := e2ePost(t, cfg, upstream, "/v1/images/generations", sent)
+
+	if status != http.StatusOK {
+		t.Fatalf("status = %d", status)
+	}
+	if got := gotBody(); string(got) != sent {
+		t.Errorf("non-JSON body must be forwarded unchanged: %q", got)
+	}
+}
+
+func TestE2E_RewriteLaterRuleWins(t *testing.T) {
+	cfg := ruleConfig(
+		RequestRule{
+			Name:    "first",
+			Match:   RuleMatch{Path: "/v1/images/generations"},
+			SetBody: map[string]json.RawMessage{"watermark": json.RawMessage("false")},
+		},
+		RequestRule{
+			Name:    "second",
+			Match:   RuleMatch{Path: "/v1/images/generations"},
+			SetBody: map[string]json.RawMessage{"watermark": json.RawMessage("true")},
+		},
+	)
+	upstream, gotBody := captureBodyUpstream()
+
+	status, _, _ := e2ePost(t, cfg, upstream, "/v1/images/generations", `{"prompt":"cat"}`)
+
+	if status != http.StatusOK {
+		t.Fatalf("status = %d", status)
+	}
+	body := gotBody()
+	var parsed map[string]json.RawMessage
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		t.Fatalf("upstream body is not JSON: %v; %q", err, body)
+	}
+	if string(parsed["watermark"]) != "true" {
+		t.Errorf("watermark = %q, want true (later rule wins)", parsed["watermark"])
 	}
 }
 

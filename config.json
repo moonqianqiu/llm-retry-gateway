@@ -36,5 +36,19 @@
     "concurrency_rate_limit_exceeded",
     "tpm exhausted",
     "rpm exhausted"
+  ],
+  "requestRules": [
+    {
+      "name": "sensenova-image-no-watermark",
+      "match": {
+        "upstreamHost": "token.sensenova.cn",
+        "path": "/v1/images/generations",
+        "method": "POST"
+      },
+      "setBody": {
+        "watermark": false,
+        "self_correction": true
+      }
+    }
   ]
 }

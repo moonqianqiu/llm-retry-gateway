@@ -3,7 +3,8 @@
 // Agent 把 OpenAI 兼容 base URL 指向 http://127.0.0.1:18888/https://upstream.host/v1，
 // 网关剥离前缀后转发到真实上游；/chat/completions、/responses、/messages 三个端点
 // （/chat/completions 为主，后两个按需）的 429 无限重试，
-// 网关层 5xx（502/503/504 + Cloudflare 52x）与网络层错误共用 max5xxRetries 有限重试。
+// 网关层 5xx（502/503/504 + Cloudflare 52x）与网络层错误共用 max5xxRetries 重试（-1 = 无限）。
+// 另可按 requestRules 改写命中请求的 JSON 请求体顶层字段与请求头。
 package main
 
 import (
@@ -83,6 +84,25 @@ type RampConfig struct {
 	JitterRatio float64 `json:"jitterRatio"`
 }
 
+// RequestRule 是一条配置驱动的请求改写规则：match 命中后，把 setBody 的顶层键
+// 覆盖进 JSON 请求体、把 setHeaders 的键值 Set 进上游请求头。只改发往上游的请求，
+// 不改上游响应；规则本身在启动时全量校验，运行期不会因配置问题中断转发。
+type RequestRule struct {
+	Name       string                     `json:"name"`
+	Match      RuleMatch                  `json:"match"`
+	SetBody    map[string]json.RawMessage `json:"setBody"`
+	SetHeaders map[string]string          `json:"setHeaders"`
+}
+
+// RuleMatch 的字段都是「写了才限制」；upstreamHost 与 path 至少写一个，
+// 防止一条空 match 把所有请求都改写。
+type RuleMatch struct {
+	UpstreamHost string `json:"upstreamHost"`
+	Path         string `json:"path"`
+	PathMatch    string `json:"pathMatch"` // exact（默认）/ prefix / suffix
+	Method       string `json:"method"`
+}
+
 type Config struct {
 	Listen                   string     `json:"listen"`
 	AllowHttp                bool       `json:"allowHttp"`
@@ -98,10 +118,13 @@ type Config struct {
 	NonStreamResponseHeaderTimeoutSec int  `json:"nonStreamResponseHeaderTimeoutSec"`
 	SmallRetryAfterFixed              bool `json:"smallRetryAfterFixed"`
 	// Max5xxRetries 是 5xx 状态与网络层错误（连接重置 / DNS / EOF / HTTP2 流错误等）
-	// 共用的重试预算；0 = 两者都不重试。
+	// 共用的重试预算；0 = 两者都不重试，-1 = 无限重试（直到成功或客户端断开）。
 	Max5xxRetries          int      `json:"max5xxRetries"`
 	QuotaExhaustedPatterns []string `json:"quotaExhaustedPatterns"`
 	RateLimitPatterns      []string `json:"rateLimitPatterns"`
+	// RequestRules 按上游 host + 路径 + 方法匹配，命中后改写请求体顶层字段 / 请求头；
+	// 未命中的请求保持原样转发（透传路径仍是零缓冲流式转发）。
+	RequestRules []RequestRule `json:"requestRules"`
 }
 
 type Classification int
@@ -300,15 +323,14 @@ func validateConfig(cfg *Config) error {
 	if cfg.NonStreamResponseHeaderTimeoutSec < 0 {
 		return fmt.Errorf("nonStreamResponseHeaderTimeoutSec must be >= 0 (0 = unlimited), got %d", cfg.NonStreamResponseHeaderTimeoutSec)
 	}
-	if cfg.Max5xxRetries < 0 {
-		return fmt.Errorf("max5xxRetries must be >= 0, got %d", cfg.Max5xxRetries)
+	if cfg.Max5xxRetries < -1 {
+		return fmt.Errorf("max5xxRetries must be >= -1 (-1 = unlimited), got %d", cfg.Max5xxRetries)
 	}
 	if _, ok := levelFromString(cfg.LogLevel); !ok {
 		return fmt.Errorf("logLevel must be debug/info/warn/error, got %q", cfg.LogLevel)
 	}
 	for i, h := range cfg.AllowedUpstreamHosts {
-		t := strings.TrimSpace(h)
-		if t == "" || strings.Contains(t, "://") || strings.Contains(t, "/") {
+		if !validBareHostname(h) {
 			// 「https://api.example.com」这类条目经 normalizeHost 会归一成 "https"，
 			// 静默变成永不匹配的死规则，故启动即拒收。
 			return fmt.Errorf("allowedUpstreamHosts[%d] %q must be a bare hostname (no scheme or path)", i, h)
@@ -328,6 +350,132 @@ func validateConfig(cfg *Config) error {
 		}
 		if ramp.JitterRatio < 0 || ramp.JitterRatio > 1 {
 			return fmt.Errorf("%s.jitterRatio must be in [0,1], got %v", name, ramp.JitterRatio)
+		}
+	}
+	if err := validateRequestRules(cfg.RequestRules); err != nil {
+		return err
+	}
+	return nil
+}
+
+// validBareHostname 判定 host 是否为不带 scheme / 路径的裸主机名；
+// allowedUpstreamHosts 与 requestRules.match.upstreamHost 共用同一口径。
+func validBareHostname(h string) bool {
+	t := strings.TrimSpace(h)
+	return t != "" && !strings.Contains(t, "://") && !strings.Contains(t, "/")
+}
+
+// forbiddenRuleHeaders 是规则不得注入的请求头：前三个由 net/http 按 body 自动计算，
+// 注入会与真实 body 长度冲突；Accept-Encoding 在重试路径会被网关删除（网关要拿明文做
+// 分类），注入了也不生效；其余是逐跳头，代理不得转发。
+var forbiddenRuleHeaders = map[string]bool{
+	"Host":              true,
+	"Content-Length":    true,
+	"Transfer-Encoding": true,
+	"Connection":        true,
+	"Proxy-Connection":  true,
+	"Expect":            true,
+	"Accept-Encoding":   true,
+}
+
+// validRuleName 限制规则名只能由字母数字与 . _ - 组成：规则名会进 key=value 日志，
+// 含空格/引号会破坏日志解析，也便于在 config 里肉眼定位。
+func validRuleName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '_', r == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// validHeaderName 按 RFC 7230 token 字符集校验（tchar = 字母数字与 !#$%&'*+-.^_`|~）。
+// 名字里混入空格、冒号或非 ASCII 会让 net/http 在发请求时才报错（502），故启动即拦。
+func validHeaderName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// validateRequestRules 在启动时把「运行期会静默失效」的规则拦下来：空名/重名、空 match、
+// 非法 pathMatch、非法 JSON 值、注入传输层头。错误前缀 requestRules[i] 便于定位。
+func validateRequestRules(rules []RequestRule) error {
+	seen := make(map[string]bool, len(rules))
+	for i, rule := range rules {
+		prefix := fmt.Sprintf("requestRules[%d]", i)
+		if !validRuleName(rule.Name) {
+			return fmt.Errorf("%s.name %q must be non-empty and contain only letters, digits, '.', '_' or '-'", prefix, rule.Name)
+		}
+		if seen[rule.Name] {
+			return fmt.Errorf("%s.name %q is duplicated", prefix, rule.Name)
+		}
+		seen[rule.Name] = true
+
+		if rule.Match.UpstreamHost == "" && rule.Match.Path == "" {
+			return fmt.Errorf("%s.match must set upstreamHost or path", prefix)
+		}
+		if h := rule.Match.UpstreamHost; h != "" && !validBareHostname(h) {
+			return fmt.Errorf("%s.match.upstreamHost %q must be a bare hostname (no scheme or path)", prefix, h)
+		}
+		if p := rule.Match.Path; p != "" {
+			if !strings.HasPrefix(p, "/") {
+				return fmt.Errorf("%s.match.path %q must start with '/'", prefix, p)
+			}
+			switch rule.Match.PathMatch {
+			case "", "exact", "prefix", "suffix":
+			default:
+				return fmt.Errorf("%s.match.pathMatch must be exact/prefix/suffix, got %q", prefix, rule.Match.PathMatch)
+			}
+		} else if rule.Match.PathMatch != "" {
+			return fmt.Errorf("%s.match.pathMatch requires match.path", prefix)
+		}
+		if m := rule.Match.Method; strings.ContainsAny(m, " \t\r\n") {
+			return fmt.Errorf("%s.match.method %q must not contain whitespace", prefix, m)
+		}
+		if len(rule.SetBody) == 0 && len(rule.SetHeaders) == 0 {
+			return fmt.Errorf("%s must set setBody or setHeaders", prefix)
+		}
+		for k, v := range rule.SetBody {
+			if strings.TrimSpace(k) == "" {
+				return fmt.Errorf("%s.setBody has an empty key", prefix)
+			}
+			if !json.Valid(v) {
+				return fmt.Errorf("%s.setBody[%q] is not valid JSON", prefix, k)
+			}
+		}
+		seenHeaders := make(map[string]bool, len(rule.SetHeaders))
+		for name, value := range rule.SetHeaders {
+			if !validHeaderName(name) {
+				return fmt.Errorf("%s.setHeaders has an invalid header name %q", prefix, name)
+			}
+			if strings.ContainsAny(value, "\r\n") {
+				// CR/LF 会让 net/http 拒绝写请求（502），也可能是头注入尝试。
+				return fmt.Errorf("%s.setHeaders[%q] must not contain CR/LF", prefix, name)
+			}
+			canonical := http.CanonicalHeaderKey(name)
+			if seenHeaders[canonical] {
+				// 大小写不同的同名头会落到同一个 canonical key，最终谁生效取决于 map 遍历顺序。
+				return fmt.Errorf("%s.setHeaders has duplicate header %q (case-insensitive)", prefix, name)
+			}
+			seenHeaders[canonical] = true
+			if forbiddenRuleHeaders[canonical] {
+				return fmt.Errorf("%s.setHeaders must not inject %q (computed or hop-by-hop header)", prefix, name)
+			}
 		}
 	}
 	return nil
@@ -413,7 +561,7 @@ func handle(w http.ResponseWriter, r *http.Request, cfg *Config, logger *Logger,
 	if isRetryPath(u.Path) {
 		handleChat(w, r, u, cfg, logger, clients)
 	} else {
-		handlePassthrough(w, r, u, logger, clients.stream)
+		handlePassthrough(w, r, u, cfg, logger, clients.stream)
 	}
 }
 
@@ -488,6 +636,109 @@ func isStreamRequest(body []byte) bool {
 	return v.Stream
 }
 
+// matchRules 返回按配置顺序命中的所有规则；host 经 normalizeHost 归一（大小写/端口/尾点），
+// path 大小写敏感，method 大小写不敏感。match 里的空字段表示不限制。
+func matchRules(rules []RequestRule, host, path, method string) []*RequestRule {
+	host = normalizeHost(host)
+	var matched []*RequestRule
+	for i := range rules {
+		rule := &rules[i]
+		if h := rule.Match.UpstreamHost; h != "" && normalizeHost(h) != host {
+			continue
+		}
+		if p := rule.Match.Path; p != "" {
+			switch rule.Match.PathMatch {
+			case "prefix":
+				if !strings.HasPrefix(path, p) {
+					continue
+				}
+			case "suffix":
+				if !strings.HasSuffix(path, p) {
+					continue
+				}
+			default: // exact
+				if path != p {
+					continue
+				}
+			}
+		}
+		if m := rule.Match.Method; m != "" && !strings.EqualFold(m, method) {
+			continue
+		}
+		matched = append(matched, rule)
+	}
+	return matched
+}
+
+// rulesNeedBody 判断命中规则里是否有需要改请求体的：只注入请求头的规则
+// 可以让透传路径保持零缓冲转发。
+func rulesNeedBody(rules []*RequestRule) bool {
+	for _, rule := range rules {
+		if len(rule.SetBody) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// rewriteBody 把命中规则的 setBody 顶层键覆盖进 JSON 对象并重新编码；键序会按
+// json.Marshal 的字典序重排、空白被压缩，仅影响命中的请求。body 不是 JSON 对象
+// （数组 / 字符串 / 非法 JSON）时返回错误，由调用方保留原 body 继续转发。
+func rewriteBody(body []byte, rules []*RequestRule) ([]byte, int, error) {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(body, &obj); err != nil {
+		return body, 0, err
+	}
+	if obj == nil { // body 为字面量 null：当作空对象处理
+		obj = make(map[string]json.RawMessage)
+	}
+	injected := 0
+	for _, rule := range rules {
+		for k, v := range rule.SetBody {
+			obj[k] = v
+			injected++
+		}
+	}
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return body, 0, err
+	}
+	return out, injected, nil
+}
+
+// applyBodyRules 把命中规则的 setBody 应用到已缓冲的 body；改写失败只记 Warn 并
+// 返回原 body（ok=false），调用方据此保持原样转发、不更新 ContentLength。
+func applyBodyRules(body []byte, rules []*RequestRule, logger *Logger, reqID string) ([]byte, int, bool) {
+	out, injected, err := rewriteBody(body, rules)
+	if err != nil {
+		logger.Warn("req=%s rewrite body skipped: %v", reqID, err)
+		return body, 0, false
+	}
+	return out, injected, true
+}
+
+// applyRuleHeaders 用 Set 覆盖写入规则头：同名头只保留规则值，重复执行结果不变。
+// 必须在 prepareUpstreamHeader 之后调用，否则逐跳头清理会删掉注入项。
+func applyRuleHeaders(h http.Header, rules []*RequestRule) int {
+	n := 0
+	for _, rule := range rules {
+		for k, v := range rule.SetHeaders {
+			h.Set(k, v)
+			n++
+		}
+	}
+	return n
+}
+
+// ruleNames 拼接规则名用于日志（名字字符集不含逗号，join 后无歧义）。
+func ruleNames(rules []*RequestRule) string {
+	names := make([]string, 0, len(rules))
+	for _, rule := range rules {
+		names = append(names, rule.Name)
+	}
+	return strings.Join(names, ",")
+}
+
 func handleChat(w http.ResponseWriter, r *http.Request, u *url.URL, cfg *Config, logger *Logger, clients *upstreamClients) {
 	ctx := r.Context()
 	reqID := newRequestID()
@@ -505,11 +756,25 @@ func handleChat(w http.ResponseWriter, r *http.Request, u *url.URL, cfg *Config,
 		return
 	}
 
+	// 命中规则才改写：body 已缓冲，直接覆盖顶层键；headers 先 Clone 再注入，
+	// 不污染客户端请求头 map。重试循环复用改写后的 body，注入只发生一次。
+	rules := matchRules(cfg.RequestRules, u.Hostname(), u.Path, r.Method)
+	header := r.Header
+	bodyKeys, headerKeys := 0, 0
+	if len(rules) > 0 {
+		if rulesNeedBody(rules) {
+			bodyBytes, bodyKeys, _ = applyBodyRules(bodyBytes, rules, logger, reqID)
+		}
+		header = r.Header.Clone()
+		headerKeys = applyRuleHeaders(header, rules)
+		logger.Info("req=%s rule=%q body_keys=%d header_keys=%d", reqID, ruleNames(rules), bodyKeys, headerKeys)
+	}
+
 	client := clients.stream
 	if !isStreamRequest(bodyBytes) {
 		client = clients.nonStream
 	}
-	resp, err := forwardWithRetry(ctx, u.String(), bodyBytes, r.Header, cfg, logger, reqID, client)
+	resp, err := forwardWithRetry(ctx, u.String(), bodyBytes, header, cfg, logger, reqID, client)
 	if err != nil {
 		writeUpstreamFailure(w, ctx, err)
 		return
@@ -519,18 +784,48 @@ func handleChat(w http.ResponseWriter, r *http.Request, u *url.URL, cfg *Config,
 	streamResponse(ctx, w, resp, logger, reqID)
 }
 
-func handlePassthrough(w http.ResponseWriter, r *http.Request, u *url.URL, logger *Logger, client *http.Client) {
+func handlePassthrough(w http.ResponseWriter, r *http.Request, u *url.URL, cfg *Config, logger *Logger, client *http.Client) {
 	ctx := r.Context()
 	reqID := newRequestID()
 
-	req, err := http.NewRequestWithContext(ctx, r.Method, u.String(), r.Body)
+	rules := matchRules(cfg.RequestRules, u.Hostname(), u.Path, r.Method)
+	body := io.Reader(r.Body)
+	contentLength := r.ContentLength
+	bodyKeys, headerKeys := 0, 0
+	if rulesNeedBody(rules) {
+		// 只有命中且要改 body 才缓冲；未命中的请求仍是零缓冲流式转发。
+		buf, err := io.ReadAll(io.LimitReader(r.Body, int64(cfg.MaxBodyBytes)+1))
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if len(buf) > cfg.MaxBodyBytes {
+			// 超限不注入、原样转发：已读前缀拼回剩余流，不因规则把大请求打坏。
+			logger.Warn("req=%s rewrite body skipped: exceeds maxBodyBytes (%d)", reqID, cfg.MaxBodyBytes)
+			body = io.MultiReader(bytes.NewReader(buf), r.Body)
+		} else {
+			rewritten, n, ok := applyBodyRules(buf, rules, logger, reqID)
+			body = bytes.NewReader(rewritten)
+			bodyKeys = n
+			if ok {
+				contentLength = int64(len(rewritten))
+			}
+		}
+	}
+
+	req, err := http.NewRequestWithContext(ctx, r.Method, u.String(), body)
 	if err != nil {
 		writeUpstreamFailure(w, ctx, err)
 		return
 	}
-	req.ContentLength = r.ContentLength // 显式设置，避免请求体退化成 chunked
+	req.ContentLength = contentLength // 显式设置，避免请求体退化成 chunked
 
 	prepareUpstreamHeader(req.Header, r.Header)
+	if len(rules) > 0 {
+		// 注入放在 prepareUpstreamHeader 之后，避免逐跳头清理把规则头删掉。
+		headerKeys = applyRuleHeaders(req.Header, rules)
+		logger.Info("req=%s rule=%q body_keys=%d header_keys=%d", reqID, ruleNames(rules), bodyKeys, headerKeys)
+	}
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -581,7 +876,7 @@ func readBodySnippet(resp *http.Response, logger *Logger, reqID string, attempt 
 }
 
 // forwardWithRetry 主循环骨架：429 无限重试（分类驱动退避）；网关层 5xx 与网络层错误
-// 共用有限重试预算，5xx 耗尽后拦截包装（见 retryGatewayFailure / retryNetworkFailure /
+// 共用重试预算（-1 = 无限），5xx 耗尽后拦截包装（见 retryGatewayFailure / retryNetworkFailure /
 // wrapGatewayFailure）；其余状态码原样返回。
 func forwardWithRetry(ctx context.Context, upstreamURL string, bodyBytes []byte,
 	originalHeader http.Header, cfg *Config, logger *Logger, reqID string, client *http.Client) (*http.Response, error) {
@@ -589,7 +884,8 @@ func forwardWithRetry(ctx context.Context, upstreamURL string, bodyBytes []byte,
 	attempt := 0
 	rampIndex := 0
 	// 5xx 状态与网络层错误共用的重试预算，独立于 429 的无限重试：同一请求无论怎样
-	// 混合失败，总尝试次数 = 1 + Max5xxRetries，退避曲线也连续共用。
+	// 混合失败，总尝试次数 = 1 + Max5xxRetries（-1 时无上限，直到客户端断开），
+	// 退避曲线也连续共用。
 	hardRetries := 0
 
 	for {
@@ -662,7 +958,7 @@ func forwardWithRetry(ctx context.Context, upstreamURL string, bodyBytes []byte,
 			continue
 		}
 
-		// 链路层网关错误（502/503/504 + Cloudflare 52x）：按 max5xxRetries 有限重试，
+		// 链路层网关错误（502/503/504 + Cloudflare 52x）：按 max5xxRetries 重试（-1 = 无限），
 		// 耗尽后拦截 HTML 包装为 OpenAI 兼容 JSON。判定见 isGatewayFailure。
 		if isGatewayFailure(resp.StatusCode) {
 			bodySnippet, truncated := readBodySnippet(resp, logger, reqID, attempt)
@@ -682,15 +978,29 @@ func forwardWithRetry(ctx context.Context, upstreamURL string, bodyBytes []byte,
 	}
 }
 
+// hardRetryExhausted 判断 5xx / 网络错误共用的重试预算是否用尽。
+// Max5xxRetries < 0（即 -1）表示无限重试：只受客户端 ctx 取消约束。
+func hardRetryExhausted(cfg *Config, used int) bool {
+	return cfg.Max5xxRetries >= 0 && used >= cfg.Max5xxRetries
+}
+
+// retryBudgetLabel 把预算值渲染成日志分母：-1 显示 unlimited。
+func retryBudgetLabel(n int) string {
+	if n < 0 {
+		return "unlimited"
+	}
+	return strconv.Itoa(n)
+}
+
 // retryGatewayFailure 决定网关错误是否继续重试：额度未用尽则按 normalRamp 退避
 // （Retry-After 封顶后作下限，rampIndex 与 429 共享保持退避曲线连续），睡眠后返回 true；
 // 额度耗尽记 final=5xx_intercept 并返回 false，由调用方走拦截包装。
-// 额度与网络层错误共用（见 retryNetworkFailure）。
+// 额度与网络层错误共用（见 retryNetworkFailure）；-1 表示无限。
 func retryGatewayFailure(ctx context.Context, resp *http.Response, rampIndex, hardRetries *int,
 	cfg *Config, logger *Logger, reqID string, attempt int) (bool, error) {
-	if *hardRetries >= cfg.Max5xxRetries {
-		logger.Info("req=%s attempt=%d status=%d retries_used=%d final=5xx_intercept",
-			reqID, attempt, resp.StatusCode, *hardRetries)
+	if hardRetryExhausted(cfg, *hardRetries) {
+		logger.Info("req=%s attempt=%d status=%d retry_used=%d/%s final=5xx_intercept",
+			reqID, attempt, resp.StatusCode, *hardRetries, retryBudgetLabel(cfg.Max5xxRetries))
 		return false, nil
 	}
 
@@ -711,13 +1021,14 @@ func retryGatewayFailure(ctx context.Context, resp *http.Response, rampIndex, ha
 }
 
 // retryNetworkFailure 决定网络层错误是否继续重试：与 retryGatewayFailure 共用 hardRetries
-// 预算与 rampIndex 退避曲线，保证总尝试次数有上限。网络错误没有 Retry-After，退避
-// 完全由 normalRamp 决定；ctx 已取消（agent 断）返回 ctx.Err() 由调用方静默收手。
+// 预算与 rampIndex 退避曲线，保证总尝试次数有上限（Max5xxRetries = -1 时无上限，直到
+// 客户端断开）。网络错误没有 Retry-After，退避完全由 normalRamp 决定；ctx 已取消
+// （agent 断）返回 ctx.Err() 由调用方静默收手。
 func retryNetworkFailure(ctx context.Context, cause error, rampIndex, hardRetries *int,
 	cfg *Config, logger *Logger, reqID string, attempt int) (bool, error) {
-	if *hardRetries >= cfg.Max5xxRetries {
-		logger.Warn("req=%s attempt=%d network_error=%v retries_used=%d final=502",
-			reqID, attempt, cause, *hardRetries)
+	if hardRetryExhausted(cfg, *hardRetries) {
+		logger.Warn("req=%s attempt=%d network_error=%v retry_used=%d/%s final=502",
+			reqID, attempt, cause, *hardRetries, retryBudgetLabel(cfg.Max5xxRetries))
 		return false, nil
 	}
 
@@ -725,8 +1036,8 @@ func retryNetworkFailure(ctx context.Context, cause error, rampIndex, hardRetrie
 	delay := computeRampDelay(&cfg.NormalRamp, *rampIndex)
 	(*rampIndex)++ // 与 429 / 5xx 共享，保持退避曲线连续
 
-	logger.Warn("req=%s attempt=%d network_error=%v retry_used=%d/%d ramp_ms=%d sleep_ms=%d before_attempt=%d",
-		reqID, attempt, cause, *hardRetries, cfg.Max5xxRetries,
+	logger.Warn("req=%s attempt=%d network_error=%v retry_used=%d/%s ramp_ms=%d sleep_ms=%d before_attempt=%d",
+		reqID, attempt, cause, *hardRetries, retryBudgetLabel(cfg.Max5xxRetries),
 		delay.Milliseconds(), delay.Milliseconds(), attempt+1)
 	if !sleepWithContext(ctx, delay) {
 		return false, ctx.Err()
