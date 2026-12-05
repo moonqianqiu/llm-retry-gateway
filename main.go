@@ -25,6 +25,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -34,6 +36,9 @@ import (
 // ---------------------------------------------------------------------------
 
 const max429BodyBytes = 64 << 10 // 65536，429 分类 / 5xx HTML 检测共用的响应体读取上限，与 maxBodyBytes 解耦
+
+// logRingSize 是 /__control/logs 能看到的最大日志行数；内存占用上限约 100 行 × 单行长度。
+const logRingSize = 100
 
 // retryPathSuffixes 列出走「缓冲请求体 → 429/5xx 重试 → HTML 包装」的端点：
 // OpenAI /chat/completions、/responses，Anthropic /messages。其余路径直接透传。
@@ -125,6 +130,13 @@ type Config struct {
 	// RequestRules 按上游 host + 路径 + 方法匹配，命中后改写请求体顶层字段 / 请求头；
 	// 未命中的请求保持原样转发（透传路径仍是零缓冲流式转发）。
 	RequestRules []RequestRule `json:"requestRules"`
+	// ControlEnabled 打开 /__control/ 本地控制台（状态 / 日志尾部 / 优雅停止）。
+	// 端点只走回环监听，且 API 请求必须带 X-Control: 1（见 Control.serve）。
+	ControlEnabled bool `json:"controlEnabled"`
+	// LogFile 非空时日志同时写入该文件（相对 CWD），文件只保留最近 LogMaxLines 行；
+	// 空字符串 = 只写 stderr（默认，保持原有行为）。
+	LogFile     string `json:"logFile"`
+	LogMaxLines int    `json:"logMaxLines"`
 }
 
 type Classification int
@@ -158,27 +170,148 @@ const (
 	LevelError
 )
 
-type Logger struct{ level LogLevel }
+// Logger 同时写 stderr、可选的轮转文件与内存环形缓冲：/__control/logs 读的就是
+// 这份缓冲，因此日志级别过滤在写入前完成（被过滤的行不会出现在控制台页面上）。
+type Logger struct {
+	level LogLevel
+	out   *log.Logger // nil 时回退到全局 log（测试里的裸 Logger 走这条路径）
+	mu    sync.Mutex
+	ring  []string
+}
 
-func (l *Logger) Debug(f string, a ...any) {
-	if l.level <= LevelDebug {
-		log.Printf("[DEBUG] "+f, a...)
+func (l *Logger) emit(level LogLevel, prefix, f string, a ...any) {
+	if l.level > level {
+		return
 	}
+	msg := fmt.Sprintf(prefix+f, a...)
+	if l.out != nil {
+		l.out.Print(msg)
+	} else {
+		log.Print(msg)
+	}
+	l.record(msg)
 }
-func (l *Logger) Info(f string, a ...any) {
-	if l.level <= LevelInfo {
-		log.Printf("[INFO]  "+f, a...)
+
+// record 追加一行到环形缓冲，满了就整体左移一格。用 copy 而非重新切片，
+// 保持底层数组复用，避免长期运行时反复分配。
+func (l *Logger) record(msg string) {
+	line := time.Now().Format("15:04:05") + " " + msg
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.ring) < logRingSize {
+		l.ring = append(l.ring, line)
+		return
 	}
+	copy(l.ring, l.ring[1:])
+	l.ring[len(l.ring)-1] = line
 }
-func (l *Logger) Warn(f string, a ...any) {
-	if l.level <= LevelWarn {
-		log.Printf("[WARN]  "+f, a...)
+
+// tail 返回最近 n 行（n 超过现有行数时返回全部）；返回值非 nil，JSON 编码为 []。
+func (l *Logger) tail(n int) []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if n > len(l.ring) {
+		n = len(l.ring)
 	}
+	out := make([]string, n)
+	copy(out, l.ring[len(l.ring)-n:])
+	return out
 }
-func (l *Logger) Error(f string, a ...any) {
-	if l.level <= LevelError {
-		log.Printf("[ERROR] "+f, a...)
+
+func (l *Logger) Debug(f string, a ...any) { l.emit(LevelDebug, "[DEBUG] ", f, a...) }
+func (l *Logger) Info(f string, a ...any)  { l.emit(LevelInfo, "[INFO]  ", f, a...) }
+func (l *Logger) Warn(f string, a ...any)  { l.emit(LevelWarn, "[WARN]  ", f, a...) }
+func (l *Logger) Error(f string, a ...any) { l.emit(LevelError, "[ERROR] ", f, a...) }
+
+// newLogger 构造日志器：stderr 恒有输出；logFile 非空时同时写入单文件日志，
+// 文件只保留最近 maxLines 行（启动时也会读回旧文件并按上限裁剪）。
+// 每次写入都同步落盘，无需 Close。
+func newLogger(level LogLevel, logFile string, maxLines int) (*Logger, error) {
+	out := io.Writer(os.Stderr)
+	if logFile != "" {
+		lf, err := newLineFile(logFile, maxLines)
+		if err != nil {
+			return nil, err
+		}
+		out = io.MultiWriter(os.Stderr, lf)
 	}
+	return &Logger{level: level, out: log.New(out, "", log.LstdFlags)}, nil
+}
+
+// lineFile 是"单文件 + 固定行数"的日志落地：始终只保留最近 maxLines 行。
+// log.Logger 每次 Print 是一次 Write（一行），因此按行裁剪足够准确；文件超过上限时
+// 整体重写，体积上限约 maxLines × 单行长度。日志量很低，重写代价可忽略。
+type lineFile struct {
+	mu       sync.Mutex
+	path     string
+	maxLines int
+	lines    []string
+}
+
+func newLineFile(path string, maxLines int) (*lineFile, error) {
+	if maxLines < 1 {
+		// 0 会让 trim 永远清空缓冲：日志静默丢失，宁可启动时报错。
+		return nil, fmt.Errorf("log maxLines must be >= 1, got %d", maxLines)
+	}
+	// 提前验证可写：父目录不存在 / 文件只读 / 被独占时启动即失败，而不是运行期
+	// 静默丢日志——log 包会忽略 Write 返回的错误。
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	_ = f.Close()
+	w := &lineFile{path: path, maxLines: maxLines}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return w, nil
+		}
+		return nil, err
+	}
+	for _, line := range strings.Split(strings.TrimSuffix(string(data), "\n"), "\n") {
+		if line != "" {
+			w.lines = append(w.lines, line)
+		}
+	}
+	if w.trim() {
+		if err := w.flushLocked(); err != nil {
+			return nil, err
+		}
+	}
+	return w, nil
+}
+
+// trim 丢弃最旧的行，使行数不超过 maxLines；返回是否发生了裁剪。
+func (w *lineFile) trim() bool {
+	if len(w.lines) <= w.maxLines {
+		return false
+	}
+	w.lines = w.lines[len(w.lines)-w.maxLines:]
+	return true
+}
+
+func (w *lineFile) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	text := strings.TrimSuffix(string(p), "\n")
+	if text == "" {
+		return len(p), nil
+	}
+	for _, line := range strings.Split(text, "\n") {
+		w.lines = append(w.lines, line)
+	}
+	w.trim()
+	if err := w.flushLocked(); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (w *lineFile) flushLocked() error {
+	if len(w.lines) == 0 {
+		return nil
+	}
+	return os.WriteFile(w.path, []byte(strings.Join(w.lines, "\n")+"\n"), 0o644)
 }
 
 // levelFromString 解析 logLevel 配置值；ok=false 表示非法。合法值集合只在此维护：
@@ -258,7 +391,9 @@ func defaultConfig() *Config {
 		ResponseHeaderTimeoutSec:          120,
 		NonStreamResponseHeaderTimeoutSec: 600, // 与 openai SDK 默认整请求超时 600s 对齐
 		SmallRetryAfterFixed:              false,
-		Max5xxRetries:                     0, // 默认不重试 5xx / 网络错误
+		Max5xxRetries:                     0,  // 默认不重试 5xx / 网络错误
+		LogFile:                           "", // 默认只写 stderr；shipped config.json 写 gateway.log
+		LogMaxLines:                       100,
 		QuotaExhaustedPatterns: []string{
 			"credit_balance_exhausted",
 			"organization_usage_limit_exceeded",
@@ -325,6 +460,11 @@ func validateConfig(cfg *Config) error {
 	}
 	if cfg.Max5xxRetries < -1 {
 		return fmt.Errorf("max5xxRetries must be >= -1 (-1 = unlimited), got %d", cfg.Max5xxRetries)
+	}
+	if cfg.LogFile != "" {
+		if cfg.LogMaxLines < 1 || cfg.LogMaxLines > 10000 {
+			return fmt.Errorf("logMaxLines must be in [1,10000] when logFile is set, got %d", cfg.LogMaxLines)
+		}
 	}
 	if _, ok := levelFromString(cfg.LogLevel); !ok {
 		return fmt.Errorf("logLevel must be debug/info/warn/error, got %q", cfg.LogLevel)
@@ -490,7 +630,13 @@ func main() {
 		log.Fatalf("config error: %v", err)
 	}
 
-	logger := &Logger{level: parseLogLevel(cfg.LogLevel)}
+	logger, err := newLogger(parseLogLevel(cfg.LogLevel), cfg.LogFile, cfg.LogMaxLines)
+	if err != nil {
+		log.Fatalf("logger error: %v", err)
+	}
+	if cfg.LogFile != "" {
+		logger.Info("log file %s (max_lines=%d)", cfg.LogFile, cfg.LogMaxLines)
+	}
 
 	if len(cfg.AllowedUpstreamHosts) == 0 {
 		logger.Warn("allowedUpstreamHosts is empty; gateway will forward to ANY host including internal network. Set it to a whitelist if this machine is shared.")
@@ -503,10 +649,15 @@ func main() {
 	clients := newUpstreamClients(streamHeaderTimeout, nonStreamHeaderTimeout)
 	logger.Info("response_header_timeout stream=%s non_stream=%s", streamHeaderTimeout, nonStreamHeaderTimeout)
 
+	ctl := newControl(cfg, *configPath, logger)
+	if ctl.enabled {
+		logger.Info("control endpoints enabled: http://%s/__control/", cfg.Listen)
+	}
+
 	srv := &http.Server{
 		Addr: cfg.Listen,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			handle(w, r, cfg, logger, clients)
+			handle(w, r, cfg, logger, clients, ctl)
 		}),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
@@ -525,6 +676,8 @@ func main() {
 	select {
 	case sig := <-sigCh:
 		logger.Info("received signal %v, shutting down...", sig)
+	case <-ctl.done:
+		logger.Info("shutdown requested from control endpoint")
 	case err := <-errCh:
 		log.Printf("server error: %v", err)
 	}
@@ -540,7 +693,7 @@ func main() {
 // 6. 请求处理
 // ---------------------------------------------------------------------------
 
-func handle(w http.ResponseWriter, r *http.Request, cfg *Config, logger *Logger, clients *upstreamClients) {
+func handle(w http.ResponseWriter, r *http.Request, cfg *Config, logger *Logger, clients *upstreamClients, ctl *Control) {
 	// Host 校验（防 DNS rebinding）：恶意页面能把域名 DNS 指到 127.0.0.1 让请求到达网关，
 	// 但浏览器禁止 JS 伪造 Host 头——非回环 Host 必是 rebinding/伪造，直接拒收。
 	if !isLoopbackHost(r.Host) {
@@ -549,6 +702,11 @@ func handle(w http.ResponseWriter, r *http.Request, cfg *Config, logger *Logger,
 		writeJSONError(w, http.StatusMisdirectedRequest, msg)
 		return
 	}
+	if isControlPath(r.URL.Path) {
+		ctl.serve(w, r)
+		return
+	}
+	ctl.requests.Add(1)
 	u, err := extractUpstreamURL(r, cfg)
 	if err != nil {
 		if ge, ok := err.(*gatewayError); ok {
@@ -1341,3 +1499,236 @@ func newRequestID() string {
 	_, _ = crand.Read(b)
 	return fmt.Sprintf("%x", b)
 }
+
+// ---------------------------------------------------------------------------
+// 12. 本地控制台（/__control/）
+// ---------------------------------------------------------------------------
+
+// Control 承载 /__control/ 的运行时状态：请求计数、启动时间、优雅停止信号。
+// 由 main() 创建后经 handle 传入，不引入包级变量。
+type Control struct {
+	enabled   bool
+	startedAt time.Time
+	cfgPath   string
+	cfg       *Config
+	logger    *Logger
+	requests  atomic.Int64
+	done      chan struct{}
+	once      sync.Once
+}
+
+func newControl(cfg *Config, cfgPath string, logger *Logger) *Control {
+	return &Control{
+		enabled:   cfg.ControlEnabled,
+		startedAt: time.Now(),
+		cfgPath:   cfgPath,
+		cfg:       cfg,
+		logger:    logger,
+		done:      make(chan struct{}),
+	}
+}
+
+// isControlPath 只认 /__control 与 /__control/*，避免把 /__controlx 之类的上游路径误吞。
+func isControlPath(p string) bool {
+	return p == "/__control" || strings.HasPrefix(p, "/__control/")
+}
+
+// serve 分发控制端点。页面本身不需要 X-Control（浏览器地址栏导航带不了自定义头，
+// 且页面无副作用）；所有有副作用的 API 都要求 X-Control: 1 —— 跨站请求带自定义头
+// 会先触发预检，而网关不回 CORS 头，浏览器因此发不出真实请求（CSRF 防护）。
+func (c *Control) serve(w http.ResponseWriter, r *http.Request) {
+	if !c.enabled {
+		writeJSONError(w, http.StatusNotFound, "control endpoints disabled; set controlEnabled: true")
+		return
+	}
+	switch strings.TrimSuffix(r.URL.Path, "/") {
+	case "/__control":
+		if !requireMethod(w, r, http.MethodGet) {
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		_, _ = io.WriteString(w, controlPageHTML)
+	case "/__control/status":
+		if !c.requireControl(w, r, http.MethodGet) {
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_ = json.NewEncoder(w).Encode(struct {
+			PID           int    `json:"pid"`
+			UptimeSeconds int64  `json:"uptimeSeconds"`
+			Listen        string `json:"listen"`
+			ConfigPath    string `json:"configPath"`
+			LogLevel      string `json:"logLevel"`
+			Requests      int64  `json:"requests"`
+		}{
+			PID:           os.Getpid(),
+			UptimeSeconds: int64(time.Since(c.startedAt).Seconds()),
+			Listen:        c.cfg.Listen,
+			ConfigPath:    c.cfgPath,
+			LogLevel:      c.cfg.LogLevel,
+			Requests:      c.requests.Load(),
+		})
+	case "/__control/logs":
+		if !c.requireControl(w, r, http.MethodGet) {
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_ = json.NewEncoder(w).Encode(struct {
+			Lines []string `json:"lines"`
+		}{Lines: c.logger.tail(parseTail(r.URL.Query().Get("tail")))})
+	case "/__control/shutdown":
+		if !c.requireControl(w, r, http.MethodPost) {
+			return
+		}
+		// 先把响应写完，再通知 main 关停：srv.Shutdown 会等本 handler 返回。
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = io.WriteString(w, "{\"status\":\"shutting down\"}\n")
+		c.once.Do(func() { close(c.done) })
+	default:
+		writeJSONError(w, http.StatusNotFound, "unknown control endpoint")
+	}
+}
+
+// requireControl 校验 CSRF 头与方法；返回 false 表示已写好错误响应。
+// 先查头再查方法：跨站简单请求（表单 / img）不带自定义头，一律 403。
+func (c *Control) requireControl(w http.ResponseWriter, r *http.Request, method string) bool {
+	if r.Header.Get("X-Control") != "1" {
+		writeJSONError(w, http.StatusForbidden, "missing X-Control: 1 header")
+		return false
+	}
+	return requireMethod(w, r, method)
+}
+
+// requireMethod 校验请求方法；不匹配时写 405 + Allow 并返回 false。
+func requireMethod(w http.ResponseWriter, r *http.Request, method string) bool {
+	if r.Method == method {
+		return true
+	}
+	w.Header().Set("Allow", method)
+	writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+	return false
+}
+
+// parseTail 解析 ?tail=N：缺省/非法/非正数或超过上限时回退到 logRingSize。
+func parseTail(s string) int {
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 1 || n > logRingSize {
+		return logRingSize
+	}
+	return n
+}
+
+const controlPageHTML = `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>llm-retry-gateway</title>
+<style>
+  :root{
+    --bg:#f4f6fa; --card:#fff; --line:#e3e8f0; --text:#1f2937; --muted:#6b7280;
+    --danger:#dc2626; --danger-dark:#b91c1c;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:32px 20px 48px;background:var(--bg);color:var(--text);
+       font:15px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif}
+  .wrap{max-width:920px;margin:0 auto}
+  header{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:20px}
+  h1{font-size:22px;font-weight:650;margin:0;letter-spacing:.2px}
+  .pill{display:inline-flex;align-items:center;gap:8px;padding:6px 14px;border-radius:999px;
+        background:#ecfdf3;color:#166534;font-size:13px;font-weight:600;border:1px solid #bbf7d0}
+  .dot{width:8px;height:8px;border-radius:50%;background:#16a34a;box-shadow:0 0 0 3px rgba(22,163,74,.15)}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:14px;margin-bottom:16px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;
+        box-shadow:0 1px 2px rgba(16,24,40,.04),0 8px 24px -18px rgba(16,24,40,.25)}
+  .stat{padding:16px 18px}
+  .stat .label{font-size:12px;color:var(--muted);letter-spacing:.4px;text-transform:uppercase}
+  .stat .value{margin-top:6px;font-size:20px;font-weight:650;font-variant-numeric:tabular-nums;word-break:break-all}
+  .panel{padding:18px}
+  .panel-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px}
+  .panel-head h2{font-size:14px;font-weight:650;margin:0;color:var(--muted)}
+  .actions{display:flex;align-items:center;gap:12px}
+  button{appearance:none;border:0;border-radius:10px;padding:10px 18px;font-size:14px;font-weight:600;
+         color:#fff;background:var(--danger);cursor:pointer;transition:background .15s,transform .05s}
+  button:hover{background:var(--danger-dark)}
+  button:active{transform:translateY(1px)}
+  button:disabled{opacity:.55;cursor:default}
+  #msg{font-size:13px;color:var(--muted)}
+  pre{margin:0;padding:14px 16px;background:#fbfcfe;border:1px solid var(--line);border-radius:10px;
+      height:46vh;min-height:220px;overflow:auto;font:13px/1.65 ui-monospace,SFMono-Regular,Consolas,monospace;
+      white-space:pre-wrap;word-break:break-all;color:#334155}
+  footer{margin-top:18px;font-size:12px;color:var(--muted);text-align:center}
+  @media (max-width:560px){body{padding:20px 12px} header{flex-direction:column;align-items:flex-start}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>llm-retry-gateway</h1>
+    <span class="pill"><span class="dot" id="dot"></span><span id="state">连接中…</span></span>
+  </header>
+
+  <div class="grid">
+    <div class="card stat"><div class="label">运行时长</div><div class="value" id="uptime">-</div></div>
+    <div class="card stat"><div class="label">请求数</div><div class="value" id="requests">-</div></div>
+    <div class="card stat"><div class="label">监听地址</div><div class="value" id="listen">-</div></div>
+    <div class="card stat"><div class="label">PID</div><div class="value" id="pid">-</div></div>
+  </div>
+
+  <div class="card panel">
+    <div class="panel-head">
+      <h2>最近日志（每 2 秒刷新，最多 100 行）</h2>
+      <div class="actions">
+        <span id="msg"></span>
+        <button id="stop">停止网关</button>
+      </div>
+    </div>
+    <pre id="logs"></pre>
+  </div>
+
+  <footer>仅监听 127.0.0.1 · 停止走 srv.Shutdown，最多等 5 秒让在途请求收尾</footer>
+</div>
+<script>
+var H = {'X-Control': '1'};
+function fmt(n){var h=Math.floor(n/3600),m=Math.floor(n%3600/60),s=n%60;return h+'h '+m+'m '+s+'s';}
+function setState(ok){
+  document.getElementById('state').textContent=ok?'运行中':'已停止或无法连接';
+  var dot=document.getElementById('dot');
+  dot.style.background=ok?'#16a34a':'#9ca3af';
+  dot.style.boxShadow=ok?'0 0 0 3px rgba(22,163,74,.15)':'0 0 0 3px rgba(156,163,175,.18)';
+}
+function refresh(){
+  fetch('/__control/status',{headers:H,cache:'no-store'}).then(function(r){if(!r.ok){throw new Error('status '+r.status);}return r.json()}).then(function(d){
+    setState(true);
+    document.getElementById('uptime').textContent=fmt(d.uptimeSeconds);
+    document.getElementById('listen').textContent=d.listen;
+    document.getElementById('requests').textContent=d.requests;
+    document.getElementById('pid').textContent=d.pid;
+  }).catch(function(){setState(false);});
+  fetch('/__control/logs?tail=100',{headers:H,cache:'no-store'}).then(function(r){if(!r.ok){throw new Error('logs '+r.status);}return r.json()}).then(function(d){
+    var pre=document.getElementById('logs');
+    var stick=pre.scrollTop+pre.clientHeight>=pre.scrollHeight-24;
+    pre.textContent=(d.lines||[]).join('\n');
+    if(stick){pre.scrollTop=pre.scrollHeight;}
+  }).catch(function(){});
+}
+document.getElementById('stop').addEventListener('click',function(){
+  if(!confirm('确定停止网关？在途请求会被中断。')){return;}
+  var b=this;b.disabled=true;
+  fetch('/__control/shutdown',{method:'POST',headers:H}).then(function(r){if(!r.ok){throw new Error('shutdown '+r.status);}document.getElementById('msg').textContent='已发送停止指令';setTimeout(refresh,500);}).catch(function(){
+    document.getElementById('msg').textContent='停止失败，请用 stop.bat';
+    b.disabled=false;
+  });
+});
+refresh();
+setInterval(refresh,2000);
+</script>
+</body>
+</html>
+`

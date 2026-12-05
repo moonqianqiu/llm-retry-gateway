@@ -9,6 +9,9 @@
   ],
   "maxBodyBytes": 16777216,
   "logLevel": "info",
+  "controlEnabled": true,
+  "logFile": "gateway.log",
+  "logMaxLines": 100,
   "normalRamp": {
     "delaysMs": [2000, 2000, 3000, 3000, 3000, 4500, 4500, 6750, 10000],
     "jitterRatio": 0.25

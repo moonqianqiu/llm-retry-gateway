@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,9 +45,33 @@ func startGateway(t *testing.T, cfg *Config) *httptest.Server {
 // startGatewayWith 自定义上游 client，用于验证流式 / 非流式的超时选择。
 func startGatewayWith(t *testing.T, cfg *Config, clients *upstreamClients) *httptest.Server {
 	t.Helper()
+	return startGatewayWithControl(t, cfg, clients, testControl(false))
+}
+
+// testControl 构造一个控制端点实例；enabled=false 时行为与未引入控制台前一致（404）。
+func testControl(enabled bool) *Control {
+	return &Control{
+		enabled:   enabled,
+		startedAt: time.Now(),
+		cfgPath:   "config.json",
+		logger:    testLogger(),
+		done:      make(chan struct{}),
+	}
+}
+
+// startGatewayWithControl 允许测试直接观察 Control 的 done / requests。
+func startGatewayWithControl(t *testing.T, cfg *Config, clients *upstreamClients, ctl *Control) *httptest.Server {
+	t.Helper()
+	ctl.cfg = cfg
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		handle(w, r, cfg, testLogger(), clients)
+		handle(w, r, cfg, ctl.logger, clients, ctl)
 	}))
+}
+
+// startControlGateway 用固定的短超时 client 启动带控制端点的网关，省去各用例重复填写 clients。
+func startControlGateway(t *testing.T, cfg *Config, ctl *Control) *httptest.Server {
+	t.Helper()
+	return startGatewayWithControl(t, cfg, newUpstreamClients(time.Second, time.Second), ctl)
 }
 
 // gatewayTarget 拼出带 // 前缀的目标 URL，同时验证 Go 客户端不会归一化 //。
@@ -510,6 +535,10 @@ func TestRepoConfigFileLoads(t *testing.T) {
 	if cfg.Max5xxRetries != 5 {
 		t.Errorf("shipped config max5xxRetries = %d, want 5", cfg.Max5xxRetries)
 	}
+	// shipped 日志守卫：单文件 gateway.log 只保留最近 100 行，防止文件无限增长
+	if cfg.LogFile != "gateway.log" || cfg.LogMaxLines != 100 {
+		t.Errorf("shipped log config drifted: file=%q max_lines=%d", cfg.LogFile, cfg.LogMaxLines)
+	}
 	// shipped 白名单守卫：增删上游域名时同步 config.json 与 README
 	gotHosts := map[string]bool{}
 	for _, h := range cfg.AllowedUpstreamHosts {
@@ -554,6 +583,8 @@ func TestValidateConfigRejects(t *testing.T) {
 		{"whitelist with path", func(c *Config) { c.AllowedUpstreamHosts = []string{"api.example.com/v1"} }},
 		{"whitelist empty entry", func(c *Config) { c.AllowedUpstreamHosts = []string{"", "api.example.com"} }},
 		{"unknown logLevel", func(c *Config) { c.LogLevel = "inof" }},
+		{"logFile with logMaxLines=0", func(c *Config) { c.LogFile = "x.log"; c.LogMaxLines = 0 }},
+		{"logFile with logMaxLines too large", func(c *Config) { c.LogFile = "x.log"; c.LogMaxLines = 10001 }},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -1843,5 +1874,342 @@ func TestE2E_RequestURIPreservesDoubleSlash(t *testing.T) {
 	}
 	if seen != "/v1/models" {
 		t.Errorf("upstream path = %q", seen)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 本地控制台（/__control/）
+// ---------------------------------------------------------------------------
+
+func controlRequest(t *testing.T, method, url string, withHeader bool) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(method, url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if withHeader {
+		req.Header.Set("X-Control", "1")
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp
+}
+
+func TestIsControlPath(t *testing.T) {
+	cases := map[string]bool{
+		"/__control":        true,
+		"/__control/":       true,
+		"/__control/status": true,
+		"/__controlx":       false,
+		"/v1/__control":     false,
+		"":                  false,
+	}
+	for in, want := range cases {
+		if got := isControlPath(in); got != want {
+			t.Errorf("isControlPath(%q) = %v, want %v", in, got, want)
+		}
+	}
+}
+
+func TestParseTail(t *testing.T) {
+	cases := map[string]int{
+		"":     100,
+		"0":    100,
+		"-5":   100,
+		"abc":  100,
+		"1":    1,
+		"200":  logRingSize,
+		"9999": logRingSize,
+	}
+	for in, want := range cases {
+		if got := parseTail(in); got != want {
+			t.Errorf("parseTail(%q) = %d, want %d", in, got, want)
+		}
+	}
+}
+
+func TestLoggerRingBuffer(t *testing.T) {
+	l := &Logger{level: LevelDebug}
+	for i := 0; i < logRingSize+10; i++ {
+		l.record("n" + strconv.Itoa(i))
+	}
+	lines := l.tail(logRingSize + 100)
+	if len(lines) != logRingSize {
+		t.Fatalf("tail length = %d, want %d", len(lines), logRingSize)
+	}
+	if !strings.Contains(lines[0], "n10") {
+		t.Errorf("oldest retained line = %q, want n10", lines[0])
+	}
+	if !strings.HasSuffix(lines[len(lines)-1], "n"+strconv.Itoa(logRingSize+9)) {
+		t.Errorf("newest line = %q", lines[len(lines)-1])
+	}
+	if b, err := json.Marshal(l.tail(0)); err != nil || string(b) != "[]" {
+		t.Errorf("tail(0) JSON = %s, %v; want []", b, err)
+	}
+}
+
+func TestLineFileKeepsLastLines(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gateway.log")
+	w, err := newLineFile(path, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		if _, err := w.Write([]byte("line-" + strconv.Itoa(i) + "\n")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "line-2\nline-3\nline-4\n"
+	if string(data) != want {
+		t.Errorf("file = %q, want %q", data, want)
+	}
+}
+
+func TestLineFilePreservesTailOnRestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gateway.log")
+	w, err := newLineFile(path, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		if _, err := w.Write([]byte("line-" + strconv.Itoa(i) + "\n")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 模拟重启：新实例读回旧文件，再写一行仍只保留最近 3 行。
+	w2, err := newLineFile(path, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w2.Write([]byte("line-5\n")); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "line-3\nline-4\nline-5\n"
+	if string(data) != want {
+		t.Errorf("file = %q, want %q", data, want)
+	}
+}
+
+func TestLineFileTrimsOversizedFileOnOpen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gateway.log")
+	if err := os.WriteFile(path, []byte("a\nb\nc\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newLineFile(path, 2); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "b\nc\n" {
+		t.Errorf("file = %q, want trimmed tail", data)
+	}
+}
+
+func TestLineFileFailsOnMissingParentDir(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "missing", "gateway.log")
+	if _, err := newLineFile(path, 10); err == nil {
+		t.Fatal("expected error when parent directory does not exist")
+	}
+}
+
+func TestNewLoggerWritesFileAndRing(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gateway.log")
+	l, err := newLogger(LevelInfo, path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Info("hello-file")
+
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), "hello-file") {
+		t.Errorf("log file missing message: %q", b)
+	}
+	lines := l.tail(1)
+	if len(lines) != 1 || !strings.Contains(lines[0], "hello-file") {
+		t.Errorf("ring = %v", lines)
+	}
+}
+
+func TestControlDisabledReturns404(t *testing.T) {
+	gw := startControlGateway(t, testConfig(), testControl(false))
+	defer gw.Close()
+
+	resp := controlRequest(t, http.MethodGet, gw.URL+"/__control/status", true)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Errorf("status = %d, want 404", resp.StatusCode)
+	}
+}
+
+func TestControlRequiresHeader(t *testing.T) {
+	ctl := testControl(true)
+	gw := startControlGateway(t, testConfig(), ctl)
+	defer gw.Close()
+
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/__control/status"},
+		{http.MethodGet, "/__control/logs"},
+		{http.MethodPost, "/__control/shutdown"},
+	} {
+		resp := controlRequest(t, tc.method, gw.URL+tc.path, false)
+		if resp.StatusCode != http.StatusForbidden {
+			t.Errorf("%s %s without X-Control: status = %d, want 403", tc.method, tc.path, resp.StatusCode)
+		}
+		resp.Body.Close()
+	}
+	select {
+	case <-ctl.done:
+		t.Fatal("shutdown triggered by a request without X-Control header")
+	default:
+	}
+}
+
+func TestControlPageServed(t *testing.T) {
+	gw := startControlGateway(t, testConfig(), testControl(true))
+	defer gw.Close()
+
+	resp := controlRequest(t, http.MethodGet, gw.URL+"/__control/", false)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+		t.Errorf("Content-Type = %q", ct)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	for _, want := range []string{"llm-retry-gateway", "X-Control", "/__control/shutdown"} {
+		if !strings.Contains(string(body), want) {
+			t.Errorf("page does not contain %q", want)
+		}
+	}
+}
+
+func TestControlStatus(t *testing.T) {
+	cfg := testConfig()
+	ctl := testControl(true)
+	gw := startControlGateway(t, cfg, ctl)
+	defer gw.Close()
+
+	// 普通请求（缺上游前缀，400）会计入 requests；控制请求本身不计。
+	resp := controlRequest(t, http.MethodGet, gw.URL+"/v1/models", false)
+	resp.Body.Close()
+
+	resp = controlRequest(t, http.MethodGet, gw.URL+"/__control/status", true)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	var got struct {
+		PID           int    `json:"pid"`
+		UptimeSeconds int64  `json:"uptimeSeconds"`
+		Listen        string `json:"listen"`
+		ConfigPath    string `json:"configPath"`
+		LogLevel      string `json:"logLevel"`
+		Requests      int64  `json:"requests"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if got.Requests != 1 {
+		t.Errorf("requests = %d, want 1", got.Requests)
+	}
+	if got.Listen != cfg.Listen || got.ConfigPath != "config.json" || got.PID != os.Getpid() {
+		t.Errorf("unexpected status: %+v", got)
+	}
+	if got.UptimeSeconds < 0 {
+		t.Errorf("uptimeSeconds = %d", got.UptimeSeconds)
+	}
+}
+
+func TestControlLogsTail(t *testing.T) {
+	ctl := testControl(true)
+	ctl.logger = &Logger{level: LevelDebug}
+	gw := startControlGateway(t, testConfig(), ctl)
+	defer gw.Close()
+
+	for i := 0; i < 5; i++ {
+		ctl.logger.Info("line-%d", i)
+	}
+
+	resp := controlRequest(t, http.MethodGet, gw.URL+"/__control/logs?tail=2", true)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	var got struct {
+		Lines []string `json:"lines"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(got.Lines) != 2 {
+		t.Fatalf("lines = %d, want 2", len(got.Lines))
+	}
+	if !strings.Contains(got.Lines[0], "line-3") || !strings.Contains(got.Lines[1], "line-4") {
+		t.Errorf("lines = %q", got.Lines)
+	}
+}
+
+func TestControlShutdown(t *testing.T) {
+	ctl := testControl(true)
+	gw := startControlGateway(t, testConfig(), ctl)
+	defer gw.Close()
+
+	resp := controlRequest(t, http.MethodPost, gw.URL+"/__control/shutdown", true)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202", resp.StatusCode)
+	}
+	select {
+	case <-ctl.done:
+	case <-time.After(time.Second):
+		t.Fatal("done channel not closed after shutdown request")
+	}
+
+	// 重复请求不得 panic（sync.Once 保护 close）。
+	resp = controlRequest(t, http.MethodPost, gw.URL+"/__control/shutdown", true)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		t.Errorf("second shutdown status = %d, want 202", resp.StatusCode)
+	}
+}
+
+func TestControlMethodNotAllowed(t *testing.T) {
+	gw := startControlGateway(t, testConfig(), testControl(true))
+	defer gw.Close()
+
+	resp := controlRequest(t, http.MethodPost, gw.URL+"/__control/status", true)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Errorf("status = %d, want 405", resp.StatusCode)
+	}
+	if allow := resp.Header.Get("Allow"); allow != http.MethodGet {
+		t.Errorf("Allow = %q, want GET", allow)
+	}
+}
+
+func TestControlUnknownEndpoint(t *testing.T) {
+	gw := startControlGateway(t, testConfig(), testControl(true))
+	defer gw.Close()
+
+	resp := controlRequest(t, http.MethodGet, gw.URL+"/__control/nope", true)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Errorf("status = %d, want 404", resp.StatusCode)
 	}
 }

@@ -4,7 +4,7 @@
 [![Release](https://github.com/moonqianqiu/llm-retry-gateway/actions/workflows/release.yml/badge.svg)](https://github.com/moonqianqiu/llm-retry-gateway/actions/workflows/release.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-本地单文件 Go HTTP 代理网关。把 OpenAI 兼容客户端的 base URL 指向网关，网关从请求路径里剥出真实上游地址并转发；**对 `/chat/completions`（主）、`/responses`、`/messages` 三个端点的 HTTP 429 做无限自动重试**；另可按 `requestRules` 改写命中请求的 JSON 请求体顶层字段与请求头。
+本地单文件 Go HTTP 代理网关。把 OpenAI 兼容客户端的 base URL 指向网关，网关从请求路径里剥出真实上游地址并转发；**对 `/chat/completions`（主）、`/responses`、`/messages` 三个端点的 HTTP 429 做无限自动重试**；另可按 `requestRules` 改写命中请求的 JSON 请求体顶层字段与请求头；开启 `controlEnabled` 后还提供一个只监听回环的 `/__control/` 本地控制台（状态 / 最近日志 / 优雅停止）。
 
 ```text
 Agent 的 base_url = http://127.0.0.1:18888/https://api.openai.com/v1
@@ -28,6 +28,8 @@ Go 标准库 only，单文件 `main.go`，无第三方依赖，不管理任何 A
 - **请求体默认原样透传，可按规则改写**：不解析模型参数；重试路径（chat / responses / messages）读入内存以支持重放（只读 `"stream"` 字段选超时），其余路径直接流式转发。命中 `requestRules` 的请求会在转发前改写 JSON 请求体顶层字段 / 请求头（例如 SenseNova 图片接口注入 `"watermark": false`），未命中的请求保持原样。
 - **默认只放行 `https://` 上游 + 只监听回环地址**，避免 Key 明文出网。
 - **Host 头校验防 DNS rebinding**：非回环 Host（恶意域名解析到 127.0.0.1 后的请求特征）直接 421 拒收——浏览器禁止 JS 伪造 Host 头，一验便知。与白名单互补：白名单挡「借手敲门」，Host 校验挡「rebinding 听回话」。
+- **本地控制台（可选）**：`controlEnabled: true` 时，浏览器打开 `http://127.0.0.1:18888/__control/` 可看运行时长 / 请求数 / PID、最近 100 行日志，点按钮优雅停止。页面与 API 只走回环监听；API 必须带 `X-Control: 1`——跨站请求带自定义头会先触发预检，网关不回 CORS 头，真实请求发不出去（CSRF 防护）。
+- **日志可落盘，单文件只留最近 N 行**：`logFile` 非空时日志同时写文件；超过 `logMaxLines`（默认 100）时丢弃最旧的行，只有一个 `gateway.log`，不会生成 `.1`/`.2`，也不会无限增长。
 
 ---
 
@@ -58,6 +60,19 @@ go build -o llm-retry-gateway.exe .
 Windows 下也可直接运行 `build.bat`（先 `go vet ./...`，再带 `-trimpath -ldflags "-s -w"` 构建）。
 
 `-config` 默认 `config.json`，**相对进程工作目录 CWD**；文件不存在或无法解析会打印错误并退出，**不会静默回退默认值**。
+
+### 开机自启与本地控制台（Windows）
+
+`controlEnabled: true` 时，浏览器打开 `http://127.0.0.1:18888/__control/` 即可管理网关（状态、最近日志、停止按钮）。停止走 `srv.Shutdown`，最多等 5 秒让在途请求收尾。
+
+不想看到控制台窗口时，把 `start-hidden.vbs` 的快捷方式放进启动文件夹（`Win+R` → `shell:startup`）：VBS 以隐藏窗口启动 `llm-retry-gateway.exe`；日志由程序写入 `gateway.log`（只保留最近 `logMaxLines` 行，默认 100）。配套脚本：
+
+| 脚本 | 作用 |
+| :--- | :--- |
+| `start-hidden.vbs` | 隐藏窗口启动（登录自启用） |
+| `stop.bat` | `taskkill` 兜底停止（页面打不开时用） |
+
+> 隐藏进程收不到 Ctrl+C，`stop.bat` 是硬杀；日常停止优先用控制台页面的按钮。
 
 ### 配置 Agent
 
@@ -172,6 +187,21 @@ Te, Trailer, Transfer-Encoding, Upgrade, Proxy-Connection
 
 安全边界：规则只作用于**已通过白名单校验**的上游请求；不能注入 `Host` / `Content-Length` / `Transfer-Encoding` / `Connection` / `Proxy-Connection` / `Expect` / `Accept-Encoding`（启动校验拒绝）。规则配置不接触 API Key。
 
+### 7. 本地控制台（/__control/）
+
+`controlEnabled: true` 时启用（默认 `false`，关闭时访问返回 404）。页面与接口都在网关同一回环监听上：
+
+| 路由 | 方法 | 说明 |
+| :--- | :--- | :--- |
+| `/__control/` | GET | 内嵌 HTML 页面（浅色）：运行时长 / 请求数 / PID、最近 100 行日志（每 2 秒刷新）、停止按钮 |
+| `/__control/status` | GET | JSON：`pid` / `uptimeSeconds` / `listen` / `configPath` / `logLevel` / `requests` |
+| `/__control/logs?tail=N` | GET | JSON：最近 N 行日志（内存环形缓冲，最多 100 行；`tail` 缺省 100） |
+| `/__control/shutdown` | POST | 优雅停止：返回 202 后走 `srv.Shutdown`（最多等 5 秒） |
+
+**安全边界**：控制接口复用同一回环监听与 Host 校验；所有有副作用的 API 必须带 `X-Control: 1`。浏览器跨站请求带自定义头会先发预检（OPTIONS），网关不回 CORS 头，真实请求发不出去——挡住「恶意网页偷偷停网关」的 CSRF。页面本身不需要该头（地址栏导航带不了自定义头，且无副作用）。不引入 token：`config.json` 是入库文件，不适合放密钥；本机其他用户/进程本来就能 `taskkill`，token 收益有限。若网关进程已死或端口没起来，页面也打不开，用 `stop.bat` / 任务管理器兜底。
+
+**日志缓冲**：`Logger` 在写 stderr / 文件的同时记最近 100 行（`logRingSize`，编译期常量）；`logLevel` 过滤在写入前完成，被过滤的行不会出现在页面上。控制请求本身不计入 `requests`。
+
 ---
 
 ## 配置参考
@@ -190,6 +220,9 @@ Te, Trailer, Transfer-Encoding, Upgrade, Proxy-Connection
   ],
   "maxBodyBytes": 16777216,
   "logLevel": "info",
+  "controlEnabled": true,
+  "logFile": "gateway.log",
+  "logMaxLines": 100,
   "normalRamp": {
     "delaysMs": [2000, 2000, 3000, 3000, 3000, 4500, 4500, 6750, 10000],
     "jitterRatio": 0.25
@@ -242,6 +275,9 @@ Te, Trailer, Transfer-Encoding, Upgrade, Proxy-Connection
 | `allowedUpstreamHosts` | []string | `[]`（shipped `config.json` 已填 4 个上游域名） | 上游 host 白名单（只填域名，不带协议/路径/端口）。为空允许所有但启动打风险提示；**填上后，本机恶意网页借网关盲打内网（localhost CSRF）会被 403 挡住**——单人本机场景最便宜的安全修复 |
 | `maxBodyBytes` | int | `16777216` | 重试路径请求体上限（16MB）。`/messages` 等端点带长上下文 / 图片时请求常超几百 KB，默认值留足余量；透传路径不受此限制 |
 | `logLevel` | string | `info` | `debug` / `info` / `warn` / `error` |
+| `controlEnabled` | bool | `false`（shipped `config.json` 为 `true`） | 启用 `/__control/` 本地控制台（状态 / 日志尾部 / 优雅停止）；见「本地控制台」一节 |
+| `logFile` | string | `""`（shipped `config.json` 为 `gateway.log`） | 非空时日志同时写入该文件（相对 CWD）；空 = 只写 stderr |
+| `logMaxLines` | int | `100` | 日志文件保留的最大行数（单文件，超出丢弃最旧行）；`logFile` 非空时须在 `[1,10000]` |
 | `normalRamp.delaysMs` | []int | 见示例 | 瞬时限流 / 未分类退避序列，循环使用 |
 | `normalRamp.jitterRatio` | float | `0.25` | 抖动比例，范围 `[0,1]` |
 | `ambiguousRamp.delaysMs` | []int | 见示例 | 模糊配额退避序列，循环使用 |
@@ -271,7 +307,7 @@ Te, Trailer, Transfer-Encoding, Upgrade, Proxy-Connection
 
 **加载顺序**：默认值 → `config.json` → 环境变量 `LISTEN` / `LOG_LEVEL`。未知键名（拼写错误）启动即报错，不静默忽略；`allowedUpstreamHosts` 条目必须是裸域名（含 scheme/路径会启动报错）；`logLevel`（含 `LOG_LEVEL` 环境变量）只接受 `debug` / `info` / `warn` / `error`，拼错同样启动报错。
 
-**启动校验**（任一失败即退出）：配置文件存在且可解析；`listen` 为回环地址；`maxBodyBytes >= 1024`；`retryAfterCapRatio >= 1`；`responseHeaderTimeoutSec >= 1`；`nonStreamResponseHeaderTimeoutSec >= 0`；`max5xxRetries >= -1`（`-1` = 无限）；两个 ramp 的 `delaysMs` 非空且全部 `> 0`、`jitterRatio ∈ [0,1]`；`requestRules` 的 name 非空且唯一、match 至少含 host/path、path 以 `/` 开头、`pathMatch` 合法、`setBody` 值均为合法 JSON、`setHeaders` 不注入传输层头且名字/值合法（无 CR/LF）。
+**启动校验**（任一失败即退出）：配置文件存在且可解析；`listen` 为回环地址；`maxBodyBytes >= 1024`；`retryAfterCapRatio >= 1`；`responseHeaderTimeoutSec >= 1`；`nonStreamResponseHeaderTimeoutSec >= 0`；`max5xxRetries >= -1`（`-1` = 无限）；`logFile` 非空时 `logMaxLines ∈ [1,10000]`；两个 ramp 的 `delaysMs` 非空且全部 `> 0`、`jitterRatio ∈ [0,1]`；`requestRules` 的 name 非空且唯一、match 至少含 host/path、path 以 `/` 开头、`pathMatch` 合法、`setBody` 值均为合法 JSON、`setHeaders` 不注入传输层头且名字/值合法（无 CR/LF）。
 
 `max429BodyBytes` 是编译期常量 `64 * 1024`，**不是配置项**：429 响应体读取上限与请求体上限解耦，分类只需 body 前缀做子串匹配。
 
@@ -286,6 +322,9 @@ Te, Trailer, Transfer-Encoding, Upgrade, Proxy-Connection
 | 缺少上游 URL 前缀 / 解析失败 / scheme 非法 / 读请求体失败 | 400 |
 | `http://` 上游且 `allowHttp: false` → `http upstream not allowed; set allowHttp: true to enable` | 400 |
 | host 不在白名单 | 403 |
+| 控制 API 缺少 `X-Control: 1` | 403 |
+| 控制接口未启用（`controlEnabled: false`）或未知子路径 | 404 |
+| 控制 API 方法不匹配 | 405 |
 | 请求 Host 非回环地址（防 DNS rebinding） | 421 |
 | 重试路径请求体超过 `maxBodyBytes` | 413 |
 | 透传路径上游失败 / 重试路径网络错误重试耗尽 / `http.NewRequest` 失败（后者不重试；均不带 `x-should-retry: false`——网关已用尽自身重试，SDK 自己的重试是最后兜底） | 502 |
@@ -297,7 +336,7 @@ Te, Trailer, Transfer-Encoding, Upgrade, Proxy-Connection
 
 ## 日志
 
-`[INFO]` / `[WARN]` 级别输出 `req`（8 位 hex）、`attempt`、`upstream`、`status`、`class`、`retry_after`、`retry_used`（分母为配置的预算；`-1` 显示 `unlimited`）、`sleep_ms`、`final`（`ok` / `passthrough` / `5xx_retry` / `5xx_intercept` / `502`）。`final=502` 表示网络错误重试耗尽（或预算为 0 时首次即退）；流中断用 `logger.Warn` 记日志后结束。命中改写规则时输出 `rule`、`body_keys`、`header_keys`；规则命中但 body 超过 `maxBodyBytes` 或不是 JSON 对象时打 `[WARN] rewrite body skipped`。
+`[INFO]` / `[WARN]` 级别输出 `req`（8 位 hex）、`attempt`、`upstream`、`status`、`class`、`retry_after`、`retry_used`（分母为配置的预算；`-1` 显示 `unlimited`）、`sleep_ms`、`final`（`ok` / `passthrough` / `5xx_retry` / `5xx_intercept` / `502`）。`final=502` 表示网络错误重试耗尽（或预算为 0 时首次即退）；流中断用 `logger.Warn` 记日志后结束。命中改写规则时输出 `rule`、`body_keys`、`header_keys`；规则命中但 body 超过 `maxBodyBytes` 或不是 JSON 对象时打 `[WARN] rewrite body skipped`。同一份日志会进入内存环形缓冲（最近 100 行），供 `/__control/logs` 读取；`logFile` 非空时同时写入文件，只保留最近 `logMaxLines` 行。
 
 ---
 
@@ -307,7 +346,7 @@ Te, Trailer, Transfer-Encoding, Upgrade, Proxy-Connection
 go test ./... -v
 ```
 
-`main_test.go` 覆盖：URL 提取与白名单归一化、四类分类器优先级、退避与 `Retry-After` 解析（含封顶与溢出防护）、逐跳头展开、合成响应 `Content-Length` 覆盖、错误响应格式、配置校验与环境变量覆盖、未知键拒绝、请求改写规则（启动校验、host/path/method 匹配、顶层覆盖与 `json.RawMessage` 保精度、header 覆盖不追加、重试 / 透传两条路径、未命中逐字节不变、超限 / 非 JSON 原样转发、多规则后写覆盖），以及端到端的 429 重试→200、配额耗尽透传与 >64KB 截断、网络错误重试→成功 / 预算耗尽 502 / 与 5xx 共用同一预算 / 预算为 0 时不重试 / 预算为 `-1` 时无限重试（5xx 与网络错误各一组，越过有限预算继续直到成功） / agent 断开不重试、非 chat 透传不重试且 `Content-Length` 不退化、`/responses`、`/messages` 与带尾部斜杠的 chat 路径同样走重试循环、流式 / 非流式各自的响应头超时、`x-should-retry: false` 只出现在网关判定重试无意义的最终响应上、`Expect` 头不透传、gzip 压缩的配额耗尽 429 不无限重试、gzip 压缩的 5xx HTML 照常包装为 JSON、524 及 52x 家族（520–526）与 502/503/504 同路（重试→成功 + HTML 包装）、400/403/413/421、`//` 前缀保留回归。
+`main_test.go` 覆盖：URL 提取与白名单归一化、四类分类器优先级、退避与 `Retry-After` 解析（含封顶与溢出防护）、逐跳头展开、合成响应 `Content-Length` 覆盖、错误响应格式、配置校验与环境变量覆盖、未知键拒绝、请求改写规则（启动校验、host/path/method 匹配、顶层覆盖与 `json.RawMessage` 保精度、header 覆盖不追加、重试 / 透传两条路径、未命中逐字节不变、超限 / 非 JSON 原样转发、多规则后写覆盖），以及端到端的 429 重试→200、配额耗尽透传与 >64KB 截断、网络错误重试→成功 / 预算耗尽 502 / 与 5xx 共用同一预算 / 预算为 0 时不重试 / 预算为 `-1` 时无限重试（5xx 与网络错误各一组，越过有限预算继续直到成功） / agent 断开不重试、非 chat 透传不重试且 `Content-Length` 不退化、`/responses`、`/messages` 与带尾部斜杠的 chat 路径同样走重试循环、流式 / 非流式各自的响应头超时、`x-should-retry: false` 只出现在网关判定重试无意义的最终响应上、`Expect` 头不透传、gzip 压缩的配额耗尽 429 不无限重试、gzip 压缩的 5xx HTML 照常包装为 JSON、524 及 52x 家族（520–526）与 502/503/504 同路（重试→成功 + HTML 包装）、400/403/413/421、`//` 前缀保留回归、本地控制台（未启用 404、缺 `X-Control` 403、页面 / 状态 / 日志尾部、优雅停止幂等、方法不允许、未知子路径、环形缓冲上限与 `tail` 解析）。
 
 > 本地 mock 用 `httptest.NewServer` 时需 `allowHttp: true`；`httptest.NewTLSServer` 可配合默认 `allowHttp: false`。
 > `-race` 需要 cgo + gcc，本机无 gcc 时跳过。
@@ -347,12 +386,16 @@ git push origin v0.1.0
 - 请求改写只做**顶层键覆盖**，不支持嵌套路径（`a.b.c`）或数组下标；命中后请求体会按 `json.Marshal` 重排键序并压缩空白——JSON 语义不变，但仅影响命中规则的请求。
 - 透传路径命中且需改 body 时，缓冲上限为 `maxBodyBytes`：超限或 body 不是 JSON 对象时**放弃注入、原样转发并打 Warn**。规则不会让请求失败，但此时注入不生效，需看日志确认。
 - 规则按解码后的上游路径 `u.Path` 匹配。重试路径的 `match.method` 比较客户端方法，而重试循环实际固定以 `POST` 转发；对 chat / responses / messages 写 `POST` 即可。
+- 控制台是本机管理面，不是多用户功能：`controlEnabled: true` 后，本机任何用户/进程都能调用控制接口（回环监听不区分用户）；`X-Control: 1` 只挡浏览器跨站 CSRF，不是身份认证。单人本机场景可接受，共享机器请保持关闭。
+- 控制台日志只保留内存中最近 100 行，重启即清空；完整历史看 `gateway.log`（程序按 `logMaxLines` 只保留最近 100 行，单文件，通常几十 KB）。
+- 日志文件是整体重写：新行导致超过上限时会重写整个文件（日志量低，代价可忽略）；用编辑器打开该文件时可能阻止重写，关掉编辑器即可恢复。
+- 网关进程死亡或端口未监听时，控制台页面打不开，需 `stop.bat` / 任务管理器兜底。
 
 ---
 
 ## 不做什么
 
-Key 池 / 轮换 / 降级、主动限流、配置热重载、Web UI、完整 SSE 缓冲、响应体修改、嵌套 JSON 路径（`a.b.c`）改写、按模型字段匹配、API Key 管理（无环境变量注入、无兜底）、非 chat 端点重试、`maxRetries`。
+Key 池 / 轮换 / 降级、主动限流、配置热重载、完整管理 Web UI（仅本机 `/__control/` 状态页）、完整 SSE 缓冲、响应体修改、嵌套 JSON 路径（`a.b.c`）改写、按模型字段匹配、API Key 管理（无环境变量注入、无兜底）、非 chat 端点重试、`maxRetries`。
 
 ---
 
@@ -360,16 +403,17 @@ Key 池 / 轮换 / 降级、主动限流、配置热重载、Web UI、完整 SSE
 
 ```text
 1.  imports（crand "crypto/rand" + mrand "math/rand" 别名；min/max 内建、slices.Min/Max 取 ramp 极值，均 Go 1.21+）
-2.  常量：hopByHopHeaders、max429BodyBytes、retryPathSuffixes + isRetryPath、错误消息、gatewayError
-3.  类型：Config, RampConfig, RequestRule, RuleMatch, Classification, Logger, LogLevel, levelFromString, upstreamClients
+2.  常量：hopByHopHeaders、max429BodyBytes、logRingSize、retryPathSuffixes + isRetryPath、错误消息、gatewayError
+3.  类型：Config, RampConfig, RequestRule, RuleMatch, Control, Classification, Logger（环形缓冲 + 单文件行数上限）, lineFile / newLogger, LogLevel, levelFromString, upstreamClients
 4.  newUpstreamClients(streamHeaderTimeout, nonStreamHeaderTimeout) → newHTTPClient(respHeaderTimeout)（ResponseHeaderTimeout 由配置传入、CheckRedirect）；client 在 main() 构造后经参数传递，无包级变量
-5.  main / loadConfig / validateConfig / validateRequestRules / validRuleName / validHeaderName / errCh + select 优雅关闭
-6.  handle / extractUpstreamURL / normalizeHost / isLoopbackHost / isStreamRequest / matchRules / rulesNeedBody / rewriteBody / applyRuleHeaders / ruleNames / writeUpstreamFailure / handleChat / handlePassthrough
+5.  main / loadConfig / validateConfig / validateRequestRules / validRuleName / validHeaderName / newControl / errCh + ctl.done + select 优雅关闭
+6.  handle / isControlPath / extractUpstreamURL / normalizeHost / isLoopbackHost / isStreamRequest / matchRules / rulesNeedBody / rewriteBody / applyRuleHeaders / ruleNames / writeUpstreamFailure / handleChat / handlePassthrough
 7.  forwardWithRetry / isGatewayFailure / readBodySnippet / retryGatewayFailure / retryNetworkFailure / wrapGatewayFailure / buildSyntheticResponse
 8.  classify / matchesAny / extractTextForMatching / readLimited
 9.  decideDelay / computeRampDelay / parseRetryAfter / capRetryAfter / sleepWithContext / rampFor
 10. streamResponse / copyHeader / prepareUpstreamHeader / delHopByHop / writeJSONError
 11. newRequestID
+12. Control / serve / requireControl / parseTail / controlPageHTML
 ```
 
 ---
