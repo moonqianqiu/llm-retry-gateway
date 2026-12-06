@@ -15,6 +15,10 @@ Agent 的 base_url = http://127.0.0.1:18888/https://api.openai.com/v1
 
 Go 标准库 only，单文件 `main.go`，无第三方依赖，不管理任何 API Key。
 
+开启 `controlEnabled` 后，浏览器打开 `http://127.0.0.1:18888/__control/` 即可查看运行状态、请求数与最近 100 行日志，停止按钮走 `srv.Shutdown` 优雅关停：
+
+<img src="docs/control-console.png" width="860" alt="本地控制台：运行时长、请求数、监听地址、PID 与最近 100 行重试日志">
+
 ---
 
 ## 特性
