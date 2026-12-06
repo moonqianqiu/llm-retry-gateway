@@ -2115,6 +2115,7 @@ func TestControlStatus(t *testing.T) {
 		t.Fatalf("status = %d, want 200", resp.StatusCode)
 	}
 	var got struct {
+		Version       string `json:"version"`
 		PID           int    `json:"pid"`
 		UptimeSeconds int64  `json:"uptimeSeconds"`
 		Listen        string `json:"listen"`
@@ -2124,6 +2125,9 @@ func TestControlStatus(t *testing.T) {
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
 		t.Fatalf("decode: %v", err)
+	}
+	if got.Version != version {
+		t.Errorf("version = %q, want %q", got.Version, version)
 	}
 	if got.Requests != 1 {
 		t.Errorf("requests = %d, want 1", got.Requests)

@@ -35,6 +35,10 @@ import (
 // 2. 常量
 // ---------------------------------------------------------------------------
 
+// version 是网关版本号。Release 工作流用 -ldflags "-X main.version=<tag>" 注入；
+// 源码里的默认值供本地 go build / go run 使用，发版时与 tag 保持一致。
+var version = "0.4.0"
+
 const max429BodyBytes = 64 << 10 // 65536，429 分类 / 5xx HTML 检测共用的响应体读取上限，与 maxBodyBytes 解耦
 
 // logRingSize 是 /__control/logs 能看到的最大日志行数；内存占用上限约 100 行 × 单行长度。
@@ -623,7 +627,13 @@ func validateRequestRules(rules []RequestRule) error {
 
 func main() {
 	configPath := flag.String("config", "config.json", "path to config file (relative to CWD)")
+	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Printf("llm-retry-gateway %s\n", version)
+		return
+	}
 
 	cfg, err := loadConfig(*configPath)
 	if err != nil {
@@ -634,6 +644,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("logger error: %v", err)
 	}
+	logger.Info("llm-retry-gateway %s starting (config=%s)", version, *configPath)
 	if cfg.LogFile != "" {
 		logger.Info("log file %s (max_lines=%d)", cfg.LogFile, cfg.LogMaxLines)
 	}
@@ -1557,6 +1568,7 @@ func (c *Control) serve(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		_ = json.NewEncoder(w).Encode(struct {
+			Version       string `json:"version"`
 			PID           int    `json:"pid"`
 			UptimeSeconds int64  `json:"uptimeSeconds"`
 			Listen        string `json:"listen"`
@@ -1564,6 +1576,7 @@ func (c *Control) serve(w http.ResponseWriter, r *http.Request) {
 			LogLevel      string `json:"logLevel"`
 			Requests      int64  `json:"requests"`
 		}{
+			Version:       version,
 			PID:           os.Getpid(),
 			UptimeSeconds: int64(time.Since(c.startedAt).Seconds()),
 			Listen:        c.cfg.Listen,
@@ -1641,6 +1654,7 @@ const controlPageHTML = `<!doctype html>
   .wrap{max-width:920px;margin:0 auto}
   header{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:20px}
   h1{font-size:22px;font-weight:650;margin:0;letter-spacing:.2px}
+  h1 .ver{font-size:12px;font-weight:600;color:var(--muted);margin-left:8px;letter-spacing:.3px}
   .pill{display:inline-flex;align-items:center;gap:8px;padding:6px 14px;border-radius:999px;
         background:#ecfdf3;color:#166534;font-size:13px;font-weight:600;border:1px solid #bbf7d0}
   .dot{width:8px;height:8px;border-radius:50%;background:#16a34a;box-shadow:0 0 0 3px rgba(22,163,74,.15)}
@@ -1670,7 +1684,7 @@ const controlPageHTML = `<!doctype html>
 <body>
 <div class="wrap">
   <header>
-    <h1>llm-retry-gateway</h1>
+    <h1>llm-retry-gateway<span class="ver" id="ver"></span></h1>
     <span class="pill"><span class="dot" id="dot"></span><span id="state">连接中…</span></span>
   </header>
 
@@ -1710,6 +1724,7 @@ function refresh(){
     document.getElementById('listen').textContent=d.listen;
     document.getElementById('requests').textContent=d.requests;
     document.getElementById('pid').textContent=d.pid;
+    document.getElementById('ver').textContent=d.version?'v'+d.version:'';
   }).catch(function(){setState(false);});
   fetch('/__control/logs?tail=100',{headers:H,cache:'no-store'}).then(function(r){if(!r.ok){throw new Error('logs '+r.status);}return r.json()}).then(function(d){
     var pre=document.getElementById('logs');
