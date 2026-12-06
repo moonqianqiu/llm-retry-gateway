@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing tag to release, e.g. v0.1.0"
+        description: "Existing tag to release, e.g. v0.4.0"
         required: true
         type: string
 
@@ -18,6 +18,8 @@ jobs:
     runs-on: windows-latest
     permissions:
       contents: write
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -45,17 +47,36 @@ jobs:
       - name: Build
         shell: bash
         run: |
-          go build -trimpath -ldflags "-s -w" -o llm-retry-gateway.exe
+          VERSION="${TAG#v}"
+          go build -trimpath -ldflags "-s -w -X main.version=$VERSION" -o llm-retry-gateway.exe
+          ./llm-retry-gateway.exe -version
 
       - name: Checksum
         shell: bash
         run: |
           sha256sum llm-retry-gateway.exe > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Release notes from CHANGELOG
+        shell: bash
+        run: |
+          VERSION="${TAG#v}"
+          # 每个版本段后面都跟着下一个 "## [" 标题（文件末尾有 Unreleased 占位兜底），
+          # 因此可按标题切片，再删掉首行标题与末尾的下一个标题行。
+          if grep -q "^## \[$VERSION\]" CHANGELOG.md; then
+            sed -n "/^## \[$VERSION\]/,/^## \[/p" CHANGELOG.md | sed '1d;$d' | sed '/./,$!d' > release-notes.md
+            printf '\n---\n\n完整变更记录见 [CHANGELOG.md](https://github.com/%s/blob/%s/CHANGELOG.md)。\n' "$GITHUB_REPOSITORY" "$TAG" >> release-notes.md
+          fi
 
       - name: Release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
-          gh release create "$TAG" llm-retry-gateway.exe SHA256SUMS.txt --title "$TAG" --generate-notes
+          if [ -s release-notes.md ]; then
+            gh release create "$TAG" llm-retry-gateway.exe SHA256SUMS.txt \
+              --title "llm-retry-gateway $TAG" --notes-file release-notes.md --latest
+          else
+            gh release create "$TAG" llm-retry-gateway.exe SHA256SUMS.txt \
+              --title "llm-retry-gateway $TAG" --generate-notes --latest
+          fi
