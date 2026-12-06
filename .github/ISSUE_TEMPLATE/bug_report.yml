@@ -1,0 +1,57 @@
+name: Bug 反馈
+description: 网关行为不符合预期（转发失败、重试异常、配置报错等）
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提交前请先确认不是配置问题：`-config` 指向的 `config.json` 能正常加载，网关日志（stderr 或 `gateway.log`）里没有启动校验错误。
+        贴日志时请抹掉 `Authorization` 等密钥信息。
+  - type: input
+    id: version
+    attributes:
+      label: 版本
+      description: 运行 `llm-retry-gateway.exe -version` 的输出
+      placeholder: llm-retry-gateway 0.4.0
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: 运行环境
+      options:
+        - Windows
+        - macOS
+        - Linux
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: 现象
+      description: 实际发生了什么，与预期差在哪
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤
+      description: 客户端 SDK 与版本、请求路径、上游类型（OpenAI 官方 / 公益站 / Cloudflare 代理等）
+      placeholder: |
+        1. 客户端：openai-python 3.46.0，base_url=http://127.0.0.1:18888/https://...
+        2. 请求 /v1/chat/completions，stream=true
+        3. 上游持续返回 429 / 524 ...
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: 相关配置
+      description: 与问题相关的配置项（可脱敏），不要贴完整密钥
+      render: json
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志
+      description: 网关日志里对应的 `req=` / `attempt=` 行
+      render: text

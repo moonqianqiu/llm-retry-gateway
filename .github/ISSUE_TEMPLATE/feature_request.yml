@@ -1,0 +1,30 @@
+name: 功能建议
+description: 希望网关支持的新端点、新配置或新行为
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: scenario
+    attributes:
+      label: 使用场景
+      description: 什么情况下需要它，现在的做法是什么、卡在哪
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望行为
+      description: 具体到配置项名称、默认值、日志表现更好
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 备选方案
+      description: 试过的绕法，或不做的后果
+  - type: checkboxes
+    id: boundary
+    attributes:
+      label: 边界确认
+      options:
+        - label: 该需求不涉及 API Key 池 / 轮换 / 计费破解，只优化本机转发与重试
+          required: true

@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/moonqianqiu/llm-retry-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/moonqianqiu/llm-retry-gateway/actions/workflows/ci.yml)
 [![Release](https://github.com/moonqianqiu/llm-retry-gateway/actions/workflows/release.yml/badge.svg)](https://github.com/moonqianqiu/llm-retry-gateway/actions/workflows/release.yml)
+[![Version](https://img.shields.io/github/v/release/moonqianqiu/llm-retry-gateway?sort=semver&label=release)](https://github.com/moonqianqiu/llm-retry-gateway/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 本地单文件 Go HTTP 代理网关。把 OpenAI 兼容客户端的 base URL 指向网关，网关从请求路径里剥出真实上游地址并转发；**对 `/chat/completions`（主）、`/responses`、`/messages` 三个端点的 HTTP 429 做无限自动重试**；另可按 `requestRules` 改写命中请求的 JSON 请求体顶层字段与请求头；开启 `controlEnabled` 后还提供一个只监听回环的 `/__control/` 本地控制台（状态 / 最近日志 / 优雅停止）。
@@ -56,6 +57,15 @@ go build -trimpath -ldflags "-s -w" -o llm-retry-gateway.exe
 go build -o llm-retry-gateway.exe .
 ./llm-retry-gateway -config config.json
 ```
+
+查看版本（同时会出现在启动日志与 `/__control/status` 里）：
+
+```bash
+./llm-retry-gateway.exe -version
+# llm-retry-gateway 0.4.0
+```
+
+发版时版本号由 `release.yml` 按 tag 通过 `-ldflags "-X main.version=<tag>"` 注入；本地 `go build` 取 `main.go` 中 `version` 的默认值。完整版本历史见 [CHANGELOG.md](CHANGELOG.md)。
 
 Windows 下也可直接运行 `build.bat`（先 `go vet ./...`，再带 `-trimpath -ldflags "-s -w"` 构建）。
 
@@ -194,7 +204,7 @@ Te, Trailer, Transfer-Encoding, Upgrade, Proxy-Connection
 | 路由 | 方法 | 说明 |
 | :--- | :--- | :--- |
 | `/__control/` | GET | 内嵌 HTML 页面（浅色）：运行时长 / 请求数 / PID、最近 100 行日志（每 2 秒刷新）、停止按钮 |
-| `/__control/status` | GET | JSON：`pid` / `uptimeSeconds` / `listen` / `configPath` / `logLevel` / `requests` |
+| `/__control/status` | GET | JSON：`version` / `pid` / `uptimeSeconds` / `listen` / `configPath` / `logLevel` / `requests` |
 | `/__control/logs?tail=N` | GET | JSON：最近 N 行日志（内存环形缓冲，最多 100 行；`tail` 缺省 100） |
 | `/__control/shutdown` | POST | 优雅停止：返回 202 后走 `srv.Shutdown`（最多等 5 秒） |
 
@@ -358,14 +368,16 @@ go test ./... -v
 | 工作流 | 触发 | 做什么 |
 | :--- | :--- | :--- |
 | `ci.yml` | push / PR 到 `master` | `gofmt` 检查 + `go vet ./...` + `go test ./... -count=1`，`ubuntu-latest` 与 `windows-latest` 双平台 |
-| `release.yml` | 推送 `v*` tag；也可手动 `workflow_dispatch`（需填已存在的 tag 名） | 在 `windows-latest` 上 vet/test → 用上述命令构建 exe → 生成 `SHA256SUMS.txt` → 用 `gh release create --generate-notes` 建 Release 并上传两个产物 |
+| `release.yml` | 推送 `v*` tag；也可手动 `workflow_dispatch`（需填已存在的 tag 名） | 在 `windows-latest` 上 vet/test → 按 tag 注入版本号构建 exe → 生成 `SHA256SUMS.txt` → 取 `CHANGELOG.md` 中对应版本章节作为 Release 说明（没有则退回 `--generate-notes`），建 Release 并上传两个产物 |
 
 发一个版本：
 
 ```bash
-git tag -a v0.1.0 -m "v0.1.0"
-git push origin v0.1.0
+git tag -a v0.4.0 -m "v0.4.0"
+git push origin v0.4.0
 ```
+
+发版前先在 `CHANGELOG.md` 里写好该版本章节（`## [0.4.0] - YYYY-MM-DD`），Release 说明会直接取这一段；`main.go` 中的 `version` 默认值也同步改成同一个号。
 
 `release.yml` 显式声明了 `permissions: contents: write`——仓库默认的 workflow 权限是只读，不声明会导致创建 Release 失败。
 
@@ -415,6 +427,12 @@ Key 池 / 轮换 / 降级、主动限流、配置热重载、完整管理 Web UI
 11. newRequestID
 12. Control / serve / requireControl / parseTail / controlPageHTML
 ```
+
+---
+
+## 变更记录
+
+各版本的新增 / 变更 / 修复见 [CHANGELOG.md](CHANGELOG.md)。当前版本 `0.4.0`，可用 `-version` 或 `/__control/status` 确认运行中实例的版本。
 
 ---
 
